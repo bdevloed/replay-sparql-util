@@ -1,0 +1,50 @@
+# Example docker-compose file for the SPARQL replay script.
+#
+# The script uses these defaults (see replay_sparql.py --help):
+#   * Elasticsearch: http://elasticsearch:9200
+#   * Index: the first index found with prefix 'http-log-'
+#   * SPARQL endpoint: http://virtuoso:8890/sparql
+#   * Host filter: virtuoso:8890
+# So no configuration is needed as long as containers with the network
+# aliases 'elasticsearch' and 'virtuoso' are attached to the network below.
+#
+# Usage:
+#   1. Attach the external Elasticsearch and Virtuoso containers of your
+#      semantic.works stack to this network (before starting the replay):
+#
+#        docker network connect --alias elasticsearch sparql-replay <elasticsearch-container>
+#        docker network connect --alias virtuoso sparql-replay <virtuoso-container>
+#
+#   2. Start the replay:
+#
+#        docker compose up --build
+#
+#      The replay runs once and exits; its report is printed with
+#      'docker compose logs sparql-replay'.
+#
+#   3. Disconnect the external containers from the network again:
+#
+#        docker network disconnect sparql-replay <elasticsearch-container>
+#        docker network disconnect sparql-replay <virtuoso-container>
+#
+# To replay only the queries of a different period, change the command,
+# e.g. only the last 15 minutes:  command: ["--from", "15m"]
+# or from a fixed moment:         command: ["--from", "2026-09-29T11:55:01"]
+
+services:
+  sparql-replay:
+    build: .
+    container_name: sparql-replay
+    command: ["--from", "3h", "--limit", "5000"]
+    networks:
+      - sparql-replay
+    # To keep the per-query timing records (JSONL) on the host instead of
+    # only the summary report, mount a directory and pass --results-file:
+    #
+    #   volumes:
+    #     - ./results:/results
+    #   command: ["--from", "1h", "--results-file", "/results/replay-results.jsonl"]
+
+networks:
+  sparql-replay:
+    name: sparql-replay
