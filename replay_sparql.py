@@ -301,7 +301,7 @@ def main():
         print(f"Limiting replay to the first {len(queries)} queries.",
               flush=True)
 
-    duration, status, error = replay_query(args.target, "SELECT 1 WHERE {}",
+    duration, status, error = replay_query(args.target, "SELECT * WHERE {} LIMIT 1",
                                            "select", args.timeout)
     if error or status is None or not 200 <= status < 300:
         sys.exit(f"Cannot reach SPARQL endpoint {args.target}: "
