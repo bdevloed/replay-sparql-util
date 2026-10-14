@@ -12,9 +12,9 @@ SPARQL endpoint, sequentially and in original order, with timing statistics.
 
 The script fetches all logged HTTP requests that:
 
-- target the configured host (`http.request.headers.host`, default
-  `virtuoso:8890`),
-- carry a SPARQL query in `http.request.sparql`,
+- come from the configured docker compose service (`fields.compose_service`,
+  default `virtuoso`),
+- carry a SPARQL query in `http.request.sparql` or `url.query`,
 - started (`event.start`) no later than the moment this script started,
   and, when `--from` is given, no earlier than that timestamp.
 
@@ -36,9 +36,9 @@ requests.
 The script uses these defaults (see replay_sparql.py --help):
 
 - Elasticsearch: http://elasticsearch:9200
-- Index: the first index found with prefix 'http-log-'
+- Index: the most recent index found with prefix 'http-log-'
 - SPARQL endpoint: http://virtuoso:8890/sparql
-- Host filter: virtuoso:8890
+- Service filter: virtuoso
   So no configuration is needed as long as containers with the network
   aliases 'elasticsearch' and 'virtuoso' are attached to the network below.
 

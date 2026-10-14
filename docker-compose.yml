@@ -35,7 +35,7 @@ services:
   sparql-replay:
     build: .
     container_name: sparql-replay
-    command: ["--from", "3h", "--limit", "5000"]
+    command: ["--from", "5h", "--limit", "5000"]
     networks:
       - sparql-replay
     # To keep the per-query timing records (JSONL) on the host instead of

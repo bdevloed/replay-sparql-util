@@ -3,14 +3,14 @@
 SPARQL endpoint, sequentially and in original order, with timing statistics.
 
 The script fetches all logged HTTP requests that:
-  * target the configured host (``http.request.headers.host``, default
-    ``virtuoso:8890``),
-  * carry a SPARQL query in ``http.request.sparql``,
+  * come from the configured docker compose service
+    (``fields.compose_service``, default ``virtuoso``),
+  * carry a SPARQL query in ``http.request.sparql`` or ``url.query``,
   * started (``event.start``) no later than the moment this script started,
     and, when ``--from`` is given, no earlier than that timestamp.
 
-Requests are read from ``--index``, defaulting to the first index found
-in Elasticsearch with prefix ``http-log-``.
+Requests are read from ``--index``, defaulting to the most recent index
+found in Elasticsearch with prefix ``http-log-``.
 
 Queries are replayed one by one, ordered by ``event.start``, against the
 configured SPARQL endpoint (default ``http://virtuoso:8890/sparql``).
@@ -76,7 +76,30 @@ def es_json(es_url, method, path, body=None, params=None):
         return json.loads(resp.read().decode())
 
 
-def fetch_queries(es_url, index, host, cutoff_iso, page_size, from_iso=None):
+def extract_sparql(src):
+    """Extract the SPARQL query from a record, looking at
+    ``http.request.sparql`` and ``url.query``."""
+    request = src.get("http", {}).get("request", {})
+    sparql = request.get("sparql") if isinstance(request, dict) else None
+    if isinstance(sparql, list):
+        sparql = "\n".join(part for part in sparql
+                           if isinstance(part, str))
+    elif isinstance(sparql, dict):
+        # packetbeat sometimes logs the SPARQL as {content: ..., bytes: ...}
+        sparql = sparql.get("content")
+    if not sparql or not sparql.strip():
+        query_string = src.get("url", {}).get("query")
+        if isinstance(query_string, str) and query_string.strip():
+            parsed = urllib.parse.parse_qs(query_string)
+            for key in ("query", "update"):
+                if key in parsed:
+                    query_string = parsed[key][0]
+                    break
+            sparql = query_string
+    return sparql
+
+
+def fetch_queries(es_url, index, service, cutoff_iso, page_size, from_iso=None):
     pit_id = es_json(es_url, "POST", f"/{index}/_pit",
                      params={"keep_alive": "10m"})["id"]
     event_start_range = {"lte": cutoff_iso}
@@ -89,14 +112,20 @@ def fetch_queries(es_url, index, host, cutoff_iso, page_size, from_iso=None):
             body = {
                 "size": page_size,
                 "pit": {"id": pit_id, "keep_alive": "10m"},
-                "query": {"bool": {"filter": [
-                    {"term": {"http.request.headers.host.keyword": host}},
-                    {"exists": {"field": "http.request.sparql"}},
-                    {"range": {"event.start": event_start_range}},
-                ]}},
+                "query": {"bool": {
+                    "filter": [
+                        {"term": {"fields.compose_service.keyword": service}},
+                        {"range": {"event.start": event_start_range}},
+                    ],
+                    "minimum_should_match": 1,
+                    "should": [
+                        {"exists": {"field": "http.request.sparql"}},
+                        {"exists": {"field": "url.query"}},
+                    ],
+                }},
                 "sort": [{"event.start": "asc"}, {"_shard_doc": "asc"}],
                 "_source": ["event.start", "http.request.method",
-                            "http.request.sparql"],
+                            "http.request.sparql", "url.query"],
             }
             if search_after is not None:
                 body["search_after"] = search_after
@@ -106,16 +135,11 @@ def fetch_queries(es_url, index, host, cutoff_iso, page_size, from_iso=None):
                 break
             for hit in hits:
                 src = hit["_source"]
-                request = src.get("http", {}).get("request", {})
-                sparql = request.get("sparql")
-                if isinstance(sparql, list):
-                    sparql = "\n".join(sparql)
-                if not sparql or not sparql.strip():
-                    continue
+                sparql = extract_sparql(src)
                 records.append({
                     "_id": hit["_id"],
                     "event_start": src.get("event", {}).get("start"),
-                    "method": request.get("method"),
+                    "method": src.get("http", {}).get("request", {}).get("method"),
                     "sparql": sparql,
                 })
             search_after = hits[-1]["sort"]
@@ -157,12 +181,15 @@ def replay_query(target, sparql, kind, timeout):
 
 def find_default_index(es_url):
     result = es_json(es_url, "GET", "/_cat/indices",
-                     params={"format": "json"})
-    names = sorted(entry["index"] for entry in result
-                   if entry.get("index", "").startswith("http-log-"))
-    if not names:
+                     params={"format": "json", "h": "index,creation.date"})
+    indices = [(entry.get("creation.date") or "", entry["index"])
+               for entry in result
+               if entry.get("index", "").startswith("http-log-")]
+    if not indices:
         sys.exit(f"No index with prefix 'http-log-' found in {es_url}")
-    return names[0]
+    # Most recent index: by creation date if reported, else lexicographically
+    # last (index names typically end with a timestamp/date).
+    return sorted(indices, key=lambda x: (x[0], x[1]))[-1][1]
 
 
 def parse_from_timestamp(value, now):
@@ -232,10 +259,11 @@ def parse_args():
                              "(default: http://elasticsearch:9200)")
     parser.add_argument("--index", default=None,
                         help="Elasticsearch index to read (default: the "
-                             "first index found with prefix 'http-log-')")
-    parser.add_argument("--host", default="virtuoso:8890",
-                        help="Value of http.request.headers.host to select "
-                             "(default: virtuoso:8890)")
+                             "most recent index found with prefix "
+                             "'http-log-')")
+    parser.add_argument("--service", default="virtuoso",
+                        help="Value of fields.compose_service to select "
+                             "(default: virtuoso)")
     parser.add_argument("--from", dest="from_timestamp", default=None,
                         metavar="TIMESTAMP",
                         help="Only replay requests with event.start >= "
@@ -275,8 +303,8 @@ def main():
     index = args.index
     if index is None:
         index = find_default_index(args.es)
-        print(f"No --index given; using first index found with prefix "
-              f"'http-log-': {index}", flush=True)
+        print(f"No --index given; using most recent index found with "
+              f"prefix 'http-log-': {index}", flush=True)
 
     from_iso = None
     if args.from_timestamp:
@@ -290,9 +318,9 @@ def main():
     bounds = f"event.start <= {cutoff_iso}"
     if from_iso:
         bounds += f" and event.start >= {from_iso}"
-    print(f"Fetching requests to host '{args.host}' from "
+    print(f"Fetching requests to service '{args.service}' from "
           f"{args.es}/{index} with {bounds} ...", flush=True)
-    queries = fetch_queries(args.es, index, args.host, cutoff_iso,
+    queries = fetch_queries(args.es, index, args.service, cutoff_iso,
                             args.page_size, from_iso=from_iso)
     print(f"Fetched {len(queries)} requests with a SPARQL query.", flush=True)
 
@@ -353,7 +381,7 @@ def main():
 
     print(f"\nSPARQL replay report")
     print(f"====================")
-    print(f"Elasticsearch : {args.es}/{index} (host: {args.host})")
+    print(f"Elasticsearch : {args.es}/{index} (service: {args.service})")
     if from_iso:
         print(f"From          : {from_iso}")
     print(f"Replay target : {args.target}")
