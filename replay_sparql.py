@@ -151,7 +151,7 @@ def fetch_queries(es_url, index, service, cutoff_iso, page_size, from_iso=None):
     return records
 
 
-def replay_query(target, sparql, kind, timeout):
+def replay_query(target, sparql, kind, timeout, access_token=None):
     if kind == "update":
         params = {"update": sparql}
         accept = "*/*"
@@ -162,6 +162,8 @@ def replay_query(target, sparql, kind, timeout):
         target, data=urllib.parse.urlencode(params).encode(), method="POST")
     req.add_header("Content-Type", "application/x-www-form-urlencoded")
     req.add_header("Accept", accept)
+    if access_token:
+        req.add_header("Authorization", f"Bearer {access_token}")
     start = time.perf_counter()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -274,6 +276,11 @@ def parse_args():
     parser.add_argument("--target", default="http://virtuoso:8890/sparql",
                         help="SPARQL endpoint to replay against "
                              "(default: http://virtuoso:8890/sparql)")
+    parser.add_argument("--access-token", default=None,
+                        help="Access token to send as a Bearer token in the "
+                             "Authorization header with every query sent "
+                             "to the SPARQL endpoint (e.g. required by "
+                             "QLever)")
     parser.add_argument("--page-size", type=int, default=1000,
                         help="Elasticsearch page size while fetching "
                              "(default: 1000)")
@@ -330,7 +337,8 @@ def main():
               flush=True)
 
     duration, status, error = replay_query(args.target, "SELECT * WHERE {} LIMIT 1",
-                                           "select", args.timeout)
+                                           "select", args.timeout,
+                                           access_token=args.access_token)
     if error or status is None or not 200 <= status < 300:
         sys.exit(f"Cannot reach SPARQL endpoint {args.target}: "
                  f"{error or status}")
@@ -347,7 +355,8 @@ def main():
     for seq, query in enumerate(queries, 1):
         kind = classify(query["sparql"])
         duration, status, error = replay_query(args.target, query["sparql"],
-                                               kind, args.timeout)
+                                               kind, args.timeout,
+                                               access_token=args.access_token)
         record = {
             "seq": seq,
             "_id": query["_id"],
