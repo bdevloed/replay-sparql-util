@@ -133,7 +133,13 @@ as "failed on candidate only". The timing table covers the reads that survived.
 - Virtuoso rejects the union form beyond small reads: the SQL it generates
   gets too long, or its cost estimate exceeds the limit. Three patterns over
   nine graphs were already too much.
-- The filter form made Oxigraph run into its timeout on a read with `EXISTS`.
+- The filter form matches a pattern in every graph of the store, unless rows
+  are there to look it up with. The rewriter therefore lets the first pattern
+  of the query, of a subquery, of a `MINUS` group and of a group that stands
+  first in its group take its graph from `VALUES`, one lookup per allowed
+  graph. A store can still evaluate another part on its own. Oxigraph does so
+  for an `EXISTS` with a join inside, and for some `OPTIONAL` groups; such a
+  read took seconds instead of milliseconds, and one ran into the timeout.
 - On QLever the filter form takes seconds as soon as the list names a graph
   that occurs nowhere in the store, against milliseconds when it knows every
   listed graph. That includes the `empty-graph` placeholder mu-authorization

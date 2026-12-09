@@ -7,9 +7,12 @@ handle that form. This module rewrites such a query into an equivalent one
 without FROM, so that a replay can measure the alternatives on captured traffic:
 
   filter  every triple pattern in its own ``GRAPH ?g { ... }`` block. The first
-          pattern of the query takes its graph from VALUES (one lookup per
-          allowed graph); every other pattern is matched in any graph and then
-          filtered on the allowed graphs.
+          pattern of a part that a store evaluates on its own takes its graph
+          from VALUES (one lookup per allowed graph): the first pattern of the
+          query, of a subquery, of a MINUS group and of a group that stands
+          first in its group. Every other pattern joins rows that are there
+          already; it is matched in any graph and then filtered on the allowed
+          graphs.
   union   every triple pattern as a UNION of ``GRAPH <g> { ... }`` blocks, one
           per allowed graph.
 
@@ -93,7 +96,6 @@ class _Rewriter:
         self.names = {token.text[1:] for token in self.tokens if token.kind == "var"}
         self.counter = 0
         self.graphs = []
-        self.anchor_pending = True
 
     # -- helpers
 
@@ -149,7 +151,7 @@ class _Rewriter:
             index += 1
         if self.tok(index).text != "{":
             raise Unsupported("no WHERE group")
-        body, end = self.group(index, top=True)
+        body, end = self.group(index)
         if self.counter:
             self.refuse_distinct_star()  # the rewrite has added variables
         for token in self.tokens[end:]:
@@ -205,10 +207,16 @@ class _Rewriter:
 
     # -- group graph patterns
 
-    def group(self, index, top=False):
-        """Rewrite the group that starts at the brace ``index``; returns (text, index after it)."""
+    def group(self, index, joined=False):
+        """Rewrite the group that starts at the brace ``index``; returns (text, index after it).
+
+        ``joined`` says that the group joins rows that patterns before it have
+        produced. Its patterns are then looked up with a term they share with those
+        rows, and filtering on the graph afterwards is cheap. A group that starts
+        from nothing would be matched over the whole store first, so its first
+        pattern takes its graph from VALUES (filter encoding)."""
         if self.word(index + 1) == "select":
-            return self.subquery(index)  # the group is a subquery
+            return self.subquery(index)  # the group is a subquery, evaluated on its own
         out = ["{"]
         index += 1
         while True:
@@ -220,13 +228,16 @@ class _Rewriter:
             if token.text == ".":
                 index += 1
             elif token.text == "{":
-                text, index = self.group(index)
+                text, index = self.group(index, joined)
                 out.append(text)
+                if self.word(index) != "union":  # the operands of a UNION all start the same way
+                    joined = True
             elif word in ("optional", "minus"):
                 self.not_in_union(word.upper())
                 if self.tok(index + 1).text != "{":
                     raise Unsupported("%s without a group" % word.upper())
-                text, index = self.group(index + 1)
+                # a MINUS group is evaluated on its own, whatever stands before it
+                text, index = self.group(index + 1, joined and word == "optional")
                 out.append("%s %s" % (word.upper(), text))
             elif word == "union":
                 out.append("UNION")
@@ -244,7 +255,9 @@ class _Rewriter:
                 out.append(text)
             else:
                 triples, index = self.triples(index)
-                out.extend(self.scoped(triple, top) for triple in triples)
+                for triple in triples:
+                    out.append(self.scoped(triple, anchor=not joined))
+                    joined = True
 
     def subquery(self, index):
         start = index
@@ -280,7 +293,7 @@ class _Rewriter:
             self.not_in_union("EXISTS")
             if self.tok(index + 1).text != "{":
                 raise Unsupported("EXISTS without a group")
-            text, index = self.group(index + 1)
+            text, index = self.group(index + 1, joined=True)  # tested per row of its group
             return ("NOT EXISTS " if negated else "EXISTS ") + text, index
         token = self.tok(index)
         if not negated and token.kind in ("word", "iri", "pname") and self.tok(index + 1).text == "(":
@@ -307,7 +320,7 @@ class _Rewriter:
                 if self.tok(index + 1).text != "{":
                     raise Unsupported("EXISTS without a group")
                 out.append(self.text[cursor:token.end] + " ")
-                text, index = self.group(index + 1)
+                text, index = self.group(index + 1, joined=True)
                 out.append(text)
                 cursor = self.tokens[index - 1].end
                 continue
@@ -397,15 +410,14 @@ class _Rewriter:
             current = target
         return triples
 
-    def scoped(self, triple, top):
+    def scoped(self, triple, anchor):
         pattern = "%s %s %s ." % triple
         if self.encoding == "union":
             if len(self.graphs) == 1:
                 return "GRAPH %s { %s }" % (self.graphs[0], pattern)
             return " UNION ".join("{ GRAPH %s { %s } }" % (graph, pattern) for graph in self.graphs)
         variable = self.fresh("g")
-        if top and self.anchor_pending:
-            self.anchor_pending = False
+        if anchor:
             return "VALUES %s { %s } GRAPH %s { %s }" % (variable, " ".join(self.graphs), variable, pattern)
         return "GRAPH %s { %s } FILTER(%s IN (%s))" % (variable, pattern, variable, ", ".join(self.graphs))
 

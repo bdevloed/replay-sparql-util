@@ -970,6 +970,35 @@ class ScopeEncoding(unittest.TestCase):
             " OPTIONAL { GRAPH ?__g4 { ?s ex:q ?q . } FILTER(?__g4 IN " + allowed + ") } }"
             " ORDER BY ?s LIMIT 3"))
 
+    def test_filter_encoding_looks_up_per_graph_what_starts_from_nothing(self):
+        def forms(where):
+            text = self.rewritten("SELECT ?s FROM <http://g/1> FROM <http://g/2> WHERE " + where)
+            return "".join("V" if part.startswith("VALUES ?__g") else "F"
+                           for part in re.findall(r"VALUES \?__g\d+ \{[^}]*\} GRAPH|GRAPH \?__g", text))
+
+        # V: the graph comes from VALUES; F: any graph, filtered afterwards
+        self.assertEqual(forms("{ ?s a ex:T ; ex:p ?o . ?o ex:q ?v }"), "VFF")
+        # groups that join the rows of the patterns before them
+        self.assertEqual(forms("{ ?s a ex:T OPTIONAL { ?s ex:p ?o . ?o ex:q ?v } }"), "VFF")
+        self.assertEqual(forms("{ ?s a ex:T FILTER NOT EXISTS { ?s ex:p ?o } }"), "VF")
+        self.assertEqual(forms("{ FILTER EXISTS { ?s ex:p ?o } ?s a ex:T }"), "FV")
+        self.assertEqual(forms("{ ?s a ex:T BIND(EXISTS { ?s ex:p ?o } AS ?has) }"), "VF")
+        self.assertEqual(forms("{ ?s a ex:T { ?s ex:p ?o } UNION { ?s ex:q ?o } }"), "VFF")
+        self.assertEqual(forms("{ ?s a ex:T { { ?s ex:p ?o } } }"), "VF")
+        # parts that are evaluated on their own
+        self.assertEqual(forms("{ ?s a ex:T MINUS { ?s ex:p ?o . ?o ex:q ?v } }"), "VVF")
+        self.assertEqual(forms("{ ?s a ex:T { SELECT ?s WHERE { ?s ex:p ?o ; ex:q ?v } LIMIT 3 } }"), "VVF")
+        self.assertEqual(forms("{ ?s a ex:T OPTIONAL { SELECT ?s WHERE { ?s ex:p ?o } LIMIT 3 } }"), "VV")
+        self.assertEqual(forms("{ ?s a ex:T FILTER NOT EXISTS { SELECT ?s WHERE { ?s ex:p ?o } LIMIT 3 } }"), "VV")
+        # a group that stands first in its group; what follows it joins its rows
+        self.assertEqual(forms("{ { ?s a ex:T } UNION { ?s a ex:U ; ex:p ?o } ?s ex:q ?v }"), "VVFF")
+        self.assertEqual(forms("{ { SELECT ?s WHERE { ?s ex:p ?o } LIMIT 3 } ?s ex:q ?v }"), "VF")
+        self.assertEqual(forms("{ { { ?s a ex:T } } ?s ex:q ?v }"), "VF")
+        self.assertEqual(forms("{ OPTIONAL { ?s ex:p ?o } ?s a ex:T }"), "VV")
+        self.assertEqual(forms("{ ?s a ex:T MINUS { { ?s ex:p ?o } UNION { ?s ex:q ?o } ?s ex:r ?v } }"), "VVVF")
+        # VALUES, BIND and FILTER produce no rows to look a pattern up with
+        self.assertEqual(forms("{ VALUES ?t { ex:T ex:U } BIND(1 AS ?one) FILTER(?one = 1) ?s a ?t ; ex:p ?o }"), "VF")
+
     def test_union_encoding(self):
         self.assertEqual(self.rewritten("ASK FROM <http://g/1> FROM <http://g/2> { ?s ?p ?o }", "union"),
                          "ASK { { GRAPH <http://g/1> { ?s ?p ?o . } } UNION { GRAPH <http://g/2> { ?s ?p ?o . } } }")
@@ -991,10 +1020,12 @@ class ScopeEncoding(unittest.TestCase):
         self.assertNotIn("FROM", text)
         self.assertEqual(text.count("GRAPH ?__g"), 8)
         for part in ("SELECT ?uuid (COUNT(?x) AS ?n) WHERE { VALUES ?__g1 { <http://g/1> } GRAPH ?__g1 { ?m a ex:M . }",
-                     "VALUES ?c { ex:a ex:b }", "} UNION {", "MINUS { GRAPH", "ex:gone true . }",
+                     "VALUES ?c { ex:a ex:b }", "} UNION {",
+                     "MINUS { VALUES ?__g5 { <http://g/1> } GRAPH ?__g5 { ?m ex:gone true . } }",
                      'FILTER NOT EXISTS { GRAPH ?__g6 { ?m ex:hidden "yes"@en . }',
                      '&& NOT EXISTS { GRAPH ?__g7 { ?m ex:t "1"^^ex:int . }', "BIND(STR(?c) AS ?label)",
-                     "{ SELECT ?m WHERE { GRAPH ?__g8 { ?m ex:start ?d . }", "ORDER BY ?d LIMIT 5 }"):
+                     "{ SELECT ?m WHERE { VALUES ?__g8 { <http://g/1> } GRAPH ?__g8 { ?m ex:start ?d . } }",
+                     "ORDER BY ?d LIMIT 5 }"):
             self.assertIn(part, text)
         self.assertTrue(text.endswith("} GROUP BY ?uuid"))
         # one graph: the union encoding writes plain GRAPH blocks, around every pattern as well
@@ -1074,10 +1105,11 @@ class ScopeEncoding(unittest.TestCase):
         inner = "{ SELECT ?s (COUNT(?x) AS ?n) WHERE { ?s ex:p ?x } GROUP BY ?s }"
         self.assertEqual(self.rewritten("SELECT ?s ?n FROM <http://g/1> WHERE " + inner),
                          "SELECT ?s ?n WHERE { SELECT ?s (COUNT(?x) AS ?n) WHERE "
-                         "{ GRAPH ?__g1 { ?s ex:p ?x . } FILTER(?__g1 IN (<http://g/1>)) } GROUP BY ?s }")
+                         "{ VALUES ?__g1 { <http://g/1> } GRAPH ?__g1 { ?s ex:p ?x . } } GROUP BY ?s }")
         for keyword in ("OPTIONAL", "MINUS", "FILTER NOT EXISTS"):
             text = self.rewritten("SELECT ?s FROM <http://g/1> WHERE { ?s a ex:T %s %s }" % (keyword, inner))
-            self.assertIn(keyword + " { SELECT ?s (COUNT(?x) AS ?n) WHERE { GRAPH ?__g2 { ?s ex:p ?x . }", text)
+            self.assertIn(keyword + " { SELECT ?s (COUNT(?x) AS ?n) WHERE { VALUES ?__g2 { <http://g/1> } "
+                          "GRAPH ?__g2 { ?s ex:p ?x . } }", text)
             self.assertTrue(text.endswith("} GROUP BY ?s } }"), text)
         # a subquery may end in a VALUES block
         text = self.rewritten("SELECT ?s FROM <http://g/1> WHERE { { SELECT ?s WHERE { ?s ex:p ?x } "
