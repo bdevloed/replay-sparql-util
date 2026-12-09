@@ -15,11 +15,14 @@ The script fetches all logged HTTP requests that:
 - come from the configured docker compose service (`fields.compose_service`,
   default `virtuoso`),
 - carry a SPARQL query in `http.request.sparql` or `url.query`,
-- started (`event.start`) no later than the moment this script started,
-  and, when `--from` is given, no earlier than that timestamp.
+- started (`event.start`) no later than the moment this script started (or
+  `--until`), and, when `--from` is given, no earlier than that timestamp. A
+  timestamp without an offset is read as UTC.
 
-Requests are read from `--index`, defaulting to the first index found
-in Elasticsearch with prefix `http-log-`.
+Requests are read from `--index`. Without it, a replay with `--from` searches
+every index with prefix `http-log-` (the capture writes one per day, and the
+window selects the requests); without `--from` only the most recent of those
+indices is read.
 
 Queries are replayed one by one, ordered by `event.start`, against the
 configured SPARQL endpoint (default `http://virtuoso:8890/sparql`).
@@ -28,15 +31,211 @@ are sent as `query=` POSTs, updates (INSERT/DELETE/... and WITH-lead
 updates) as `update=` POSTs.
 
 At the end the script reports, per kind (SELECT and UPDATE): number of
-queries, total duration, min, max, average duration and the 10 longest
-requests.
+queries and total duration; for the requests that succeeded the min, median,
+average, 95th and 99th percentile and max duration; the failed requests by
+kind with the time they took; and the 10 longest requests. Failed requests are
+kept out of the duration figures: a fast rejection or a long timeout says
+nothing about how long the store needs to answer.
+
+## Comparing answers between two stores
+
+Timings alone can mislead: a store that answers quickly with nothing, or that
+refused the updates, looks fast. The replay therefore records a signature of
+every answer (row count and order-independent hashes, see `answers.py`) in the
+`--results-file`, and `compare_results.py` compares two such files.
+
+1.  Replay against the reference store and keep the records:
+
+        --results-file /results/virtuoso.jsonl
+
+2.  Restore the same dataset in the other store and replay the same list. A
+    results file can be used as the request list, so both runs replay exactly
+    the same requests:
+
+        --queries-file /results/virtuoso.jsonl --target http://other-store:7878/sparql --results-file /results/other.jsonl
+
+3.  Compare:
+
+        python3 compare_results.py results/virtuoso.jsonl results/other.jsonl
+
+    or, with the image:
+
+        docker compose run --rm --entrypoint python3 sparql-replay /app/compare_results.py /results/virtuoso.jsonl /results/other.jsonl
+
+Every read gets one verdict: identical, same values in a different notation
+(stores rewrite literals differently, for example `xsd:int` and `xsd:integer`,
+or `+00:00` and `Z`), same rows with different duplicates, not comparable
+(`LIMIT` without `ORDER BY`), different, or failed on one or both sides. Row
+order is never compared. Timings are reported over the reads with comparable
+answers only. `compare_results.py --help` lists the options.
+
+### Freezing the request list
+
+Fetch the captured requests once, write them to a file, and replay that file on
+every store. Give the window as absolute timestamps, so that the same list can
+be fetched again later:
+
+    --from 2026-10-14T07:00:00 --until 2026-10-14T12:10:00 --export-queries /results/requests.jsonl
+
+Then, per store:
+
+    --queries-file /results/requests.jsonl --target http://store:8890/sparql --label "qlever 0.7.0" --results-file /results/qlever.jsonl
+
+- A relative `--from` such as `5h` counts back from the start of each run, so
+  two runs fetch different lists. Use it for a quick look, not for a comparison.
+- `--from`, `--until` and `--index` select requests in Elasticsearch. A file is
+  replayed as a whole: the tool stops when one of them is given together with
+  `--queries-file`.
+- A timestamp without an offset is read as UTC. Kibana shows local time by
+  default, so add the offset when copying from it: `2026-10-14T09:00:00+02:00`.
+- The capture writes one index per day (`http-log-YYYY.MM.DD`). With `--from`
+  all of them are searched and the window selects the requests, also when it
+  lies on an earlier day or crosses midnight. Pass `--index` to read one index
+  only. The first line of the export records what was read.
+- Capture on the Virtuoso stack. app-http-logger only recognises a request as
+  SPARQL when the response is `application/sparql-results+json`, which is what
+  Virtuoso answers to queries and updates alike.
+- Every export and results file starts with a line that records where the
+  requests came from and an id of the list. `compare_results.py` warns when two
+  results files were not replayed from the same list.
+- Pin the store images to a release tag and pass it with `--label`; a tag such
+  as `latest` is a different build a month later.
+
+### Trying another way to write the graph scope
+
+mu-authorization scopes a read with one `FROM <graph>` per graph the caller may
+read, and stores differ a lot in how well they handle that form. With
+`--scope-encoding filter` or `--scope-encoding union` the replay rewrites those
+reads before sending them (see `scope.py` for the two forms and for what the
+rewriter leaves alone). To measure an encoding on a store:
+
+1.  Replay the list unchanged: `--results-file store.from.jsonl`.
+2.  Restore the dataset and replay it rewritten:
+    `--scope-encoding filter --results-file store.filter.jsonl`.
+3.  `python3 compare_results.py store.from.jsonl store.filter.jsonl`. The reads
+    must come out identical; the timing table then shows what the encoding costs
+    or gains on that store.
+
+`python3 scope.py filter < query.rq` prints what a single query becomes.
+
+Do not skip step 3. On Virtuoso 1.3.1 the union form returned wrong answers
+for queries with `MINUS` or `FILTER [NOT] EXISTS` (the condition had no effect)
+and with `OPTIONAL` (values joined to the wrong rows). Oxigraph and QLever
+answered the same texts correctly, and only the comparison showed it. The union
+encoding therefore sends queries with `OPTIONAL`, `MINUS` or `EXISTS` as
+captured when their `FROM` list names more than one graph. That leaves out
+most reads that mu-cl-resources generates; the report counts them by reason.
+With one graph no `UNION` is written, and those queries are rewritten.
+
+A rewritten read can also fail where the captured one does not, and then shows
+as "failed on candidate only". The timing table covers the reads that survived.
+
+- Virtuoso rejects the union form beyond small reads: the SQL it generates
+  gets too long, or its cost estimate exceeds the limit. Three patterns over
+  nine graphs were already too much.
+- The filter form made Oxigraph run into its timeout on a read with `EXISTS`.
+- On QLever the filter form takes seconds as soon as the list names a graph
+  that occurs nowhere in the store, against milliseconds when it knows every
+  listed graph. That includes the `empty-graph` placeholder mu-authorization
+  sends when a caller may read nothing.
+
+### Do reads get slower once the store has been written to?
+
+Some stores read slower after writes until they have reorganised their data
+(rebuilt an index, compacted), so a freshly loaded store can be its best case.
+Two ways to see it:
+
+- Both reports end with a timeline: the requests in consecutive blocks, with the
+  number of updates and the median read duration per block. A median that moves
+  after a block with many updates is the sign. Every record also has
+  `replayed_at`, the moment it was sent, so that lines in the store's own log
+  (an index rebuild, a checkpoint) can be matched to a block.
+- To measure it directly, time the same reads before and after a run that
+  writes, without restoring the dataset in between:
+
+      --queries-file requests.jsonl --reads-only --results-file before.jsonl
+      --queries-file requests.jsonl                 (the full list, with its updates)
+      --queries-file requests.jsonl --reads-only --results-file after.jsonl
+
+      python3 compare_results.py before.jsonl after.jsonl
+
+  Reads whose answers changed because of the writes are left out of the timing
+  table; the others show what the writes cost. `--reads-only` leaves out the
+  updates and every request that is not recognised as a read.
+
+### What do a longer scope and a larger store cost?
+
+Stores scale along different axes: some get slower with every graph in the
+`FROM` list, others with the size of the whole store, whatever the scope.
+
+- **Scope size.** `--pad-scope N` adds N graphs that do not exist to every
+  `FROM` list. The answers stay the same, so comparing against an unpadded
+  replay on the same store shows what a longer list costs by itself:
+
+      --reads-only --results-file store.pad0.jsonl
+      --reads-only --pad-scope 100 --results-file store.pad100.jsonl
+
+      python3 compare_results.py store.pad0.jsonl store.pad100.jsonl
+
+  Reads without a `FROM` list are not padded. The comparison then prints a
+  second timing table over the padded reads alone, which is the figure to use.
+  A read that names some of the graphs of `--pad-graphs` already, so that fewer
+  than N are left, is sent as captured as well; the report counts those.
+
+  It combines with `--scope-encoding`, to see whether another way of writing
+  the scope takes the cost away. One store needs care: QLever's filter form
+  takes seconds when the list names a graph that occurs nowhere in its data,
+  so padding with graphs that do not exist measures that and not the length of
+  the list. Pass `--pad-graphs FILE` with IRIs the store knows, one per line
+  and without a header line: IRIs taken from the data (subjects, for example)
+  that are not the name of a graph.
+- **Store size.** Replay the same list on the store as it is and on a copy that
+  holds more data in graphs outside the scopes of the requests (other
+  organisations), then compare the two results files. Reads with a `FROM` list
+  must give the same answers; their timing ratio is what the other data costs.
+  Reads without a dataset clause see the extra data; those whose answer changed
+  are left out of the timing table.
+
+Use `--reads-only` for these runs, so that writes do not change the store in
+between.
+
+Things to know:
+
+- Replayed updates change the store. Start every run from the same dataset.
+- When an update reaches one store only (it failed on the other, or the two
+  lists differ), later reads can differ as a consequence. The report names the
+  first such update.
+- A response with status 200 whose body is not a complete answer counts as a
+  failure. Some stores report a timeout that way.
+- Percentiles are nearest-rank: p95 is the smallest duration that at least 95%
+  of the requests stayed within. With fewer than 100 requests p99 is the
+  slowest one.
+- The results file is written line by line, so a replay that is stopped keeps
+  the records of the requests it has sent.
+- Numbers are compared by value. Integers are exact; numbers with a fractional
+  part are compared to 10 significant digits, because stores print computed
+  numbers with different precision.
+- With `LIMIT` or `OFFSET` and no `ORDER BY`, which rows come back is up to the
+  store. Such reads are "not comparable" unless the whole result fitted within
+  the `LIMIT`. This is decided from the query text, without parsing it.
+- When the two answers have the same number of rows but other values, the
+  report cannot show which values differ: only signatures are kept.
+- `CONSTRUCT` and `DESCRIBE` are sent with
+  `Accept: application/sparql-results+json, application/n-triples`, because
+  only Virtuoso returns graphs as JSON rows.
+- Computing the signatures takes time and memory for large answers. That time
+  is reported separately and is not part of the wall time. Answers above
+  `--max-answer-mb` (default 128) are not parsed and count as not checked;
+  `--no-answer-check` switches the signatures off altogether.
+- `python3 -m unittest` runs the tests.
 
 ## Docker setup
 
 The script uses these defaults (see replay_sparql.py --help):
 
 - Elasticsearch: http://elasticsearch:9200
-- Index: the most recent index found with prefix 'http-log-'
+- Index: with `--from`, as in the compose file, every index with prefix
+  'http-log-'; without it the most recent of them
 - SPARQL endpoint: http://virtuoso:8890/sparql
 - Service filter: virtuoso
   So no configuration is needed as long as containers with the network
@@ -66,4 +265,4 @@ To replay only the queries of a different period, change the command,
 e.g. only the last 15 minutes: command: ["--from", "15m"]
 or from a fixed moment: command: ["--from", "2026-09-29T11:55:01"]
 
-Note: by default this command only replays the 5000 first queries
+Note: by default this command replays the first 30000 requests of the last 5 hours
