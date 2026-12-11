@@ -168,10 +168,23 @@ def extract_sparql(src):
     return sparql
 
 
-def fetch_queries(es_url, index, service, cutoff_iso, page_size, from_iso=None):
+def captured_status(src):
+    """The HTTP status the capture recorded for a request, or None."""
+    response = src.get("http", {}).get("response", {})
+    status = response.get("status_code") if isinstance(response, dict) else None
+    if isinstance(status, str) and status.isascii() and status.isdigit():
+        status = int(status)
+    return status if isinstance(status, int) and not isinstance(status, bool) else None
+
+
+def fetch_queries(es_url, index, service, cutoff_iso, page_size, from_iso=None,
+                  before=False):
+    """The captured requests up to the cutoff, in the order they started;
+    with ``before`` the cutoff itself is left out, so that windows that
+    follow each other share no request."""
     pit_id = es_json(es_url, "POST", f"/{index}/_pit",
                      params={"keep_alive": "10m"})["id"]
-    event_start_range = {"lte": cutoff_iso}
+    event_start_range = {"lt" if before else "lte": cutoff_iso}
     if from_iso:
         event_start_range["gte"] = from_iso
     records = []
@@ -194,7 +207,8 @@ def fetch_queries(es_url, index, service, cutoff_iso, page_size, from_iso=None):
                 }},
                 "sort": [{"event.start": "asc"}, {"_shard_doc": "asc"}],
                 "_source": ["event.start", "http.request.method",
-                            "http.request.sparql", "url.query"],
+                            "http.request.sparql", "url.query",
+                            "http.response.status_code"],
             }
             if search_after is not None:
                 body["search_after"] = search_after
@@ -210,6 +224,7 @@ def fetch_queries(es_url, index, service, cutoff_iso, page_size, from_iso=None):
                     "event_start": src.get("event", {}).get("start"),
                     "method": src.get("http", {}).get("request", {}).get("method"),
                     "sparql": sparql,
+                    "captured_status": captured_status(src),
                 })
             search_after = hits[-1]["sort"]
     finally:
@@ -577,6 +592,7 @@ def replay_one(seq, query, settings):
         "_id": query["_id"],
         "event_start": query["event_start"],
         "original_method": query["method"],
+        "captured_status": query.get("captured_status"),
         "kind": kind,
         "form": form,
         "duration": duration,
@@ -855,6 +871,8 @@ def load_queries_file(path):
                 "event_start": item.get("event_start"),
                 "method": item.get("method") or item.get("original_method"),
                 "sparql": sparql,
+                "captured_status": captured_status(
+                    {"http": {"response": {"status_code": item.get("captured_status")}}}),
             })
     return records
 
@@ -1101,6 +1119,12 @@ def parse_args():
                              "--from counts back from that moment. Give "
                              "both as absolute timestamps to fetch the "
                              "same list again later")
+    parser.add_argument("--before", default=None, metavar="TIMESTAMP",
+                        help="Only replay requests with event.start < "
+                             "TIMESTAMP, in the same notations as --until, "
+                             "and in its place. A window from --from to "
+                             "--before shares no request with the window "
+                             "that starts where it ends")
     parser.add_argument("--export-queries", default=None, metavar="FILE",
                         help="Write the selected requests to this JSONL "
                              "file and stop, without replaying anything. "
@@ -1125,6 +1149,12 @@ def parse_args():
                              "that are not recognised as a read, are left "
                              "out of the list. For example to time the same "
                              "reads before and after a run that writes")
+    parser.add_argument("--skip-refused-updates", action="store_true",
+                        help="Leave out the updates that the store they "
+                             "were captured on did not accept (the capture "
+                             "recorded another HTTP status than 2xx): they "
+                             "changed nothing there. An update without a "
+                             "recorded status is kept")
     parser.add_argument("--timeline-blocks", type=int, default=20,
                         help="Number of consecutive blocks of requests in "
                              "the timeline at the end of the report "
@@ -1202,11 +1232,15 @@ def main():
     if args.queries_file:
         window = [option for option, value in (("--index", args.index),
                                                ("--from", args.from_timestamp),
-                                               ("--until", args.until)) if value]
+                                               ("--until", args.until),
+                                               ("--before", args.before)) if value]
         if window:
             sys.exit(f"{', '.join(window)}: not possible with --queries-file. "
                      f"These options select requests in Elasticsearch; a "
                      f"file is replayed as a whole.")
+    if args.until and args.before:
+        sys.exit("--until and --before both name the end of the window; "
+                 "give one of them")
     if args.concurrency < 1:
         sys.exit("--concurrency: give 1 or more requests at a time")
     if args.access_token:
@@ -1219,6 +1253,7 @@ def main():
         sys.exit(str(exc))
     now = datetime.now(timezone.utc)
     cutoff = (parse_timestamp(args.until, now, "--until") if args.until
+              else parse_timestamp(args.before, now, "--before") if args.before
               else now)
     cutoff_iso = iso_millis(cutoff)
 
@@ -1266,13 +1301,14 @@ def main():
         print(f"Read {len(queries)} requests from {args.queries_file}.",
               flush=True)
     else:
-        bounds = f"event.start <= {cutoff_iso}"
+        bounds = f"event.start {'<' if args.before else '<='} {cutoff_iso}"
         if from_iso:
             bounds += f" and event.start >= {from_iso}"
         print(f"Fetching requests to service '{args.service}' from "
               f"{args.es}/{index} with {bounds} ...", flush=True)
         queries = fetch_queries(args.es, index, args.service, cutoff_iso,
-                                args.page_size, from_iso=from_iso)
+                                args.page_size, from_iso=from_iso,
+                                before=bool(args.before))
         print(f"Fetched {len(queries)} requests with a SPARQL query.",
               flush=True)
 
@@ -1287,6 +1323,26 @@ def main():
         print(f"Reads only: left out {kinds['update']} updates and "
               f"{kinds['other']} requests of another kind.", flush=True)
 
+    refused = unknown = None
+    if args.skip_refused_updates:
+        updates = [q for q in queries if classify(q["sparql"]) == "update"]
+        refused = collections.Counter(
+            q["captured_status"] for q in updates
+            if q.get("captured_status") is not None
+            and not 200 <= q["captured_status"] < 300)
+        unknown = sum(1 for q in updates if q.get("captured_status") is None)
+        left_out = {id(q) for q in updates
+                    if q.get("captured_status") in refused}
+        queries = [q for q in queries if id(q) not in left_out]
+        print(f"Refused updates: left out {sum(refused.values())} of "
+              f"{len(updates)} updates, which the store they were captured "
+              f"on did not accept"
+              + (" (" + ", ".join(f"HTTP {status}: {count}" for status, count
+                                  in sorted(refused.items())) + ")"
+                 if refused else "")
+              + (f"; {unknown} have no recorded status and were kept"
+                 if unknown else ""), flush=True)
+
     if not queries:
         print("Warning: the request list is empty.", flush=True)
 
@@ -1296,10 +1352,13 @@ def main():
     else:
         source = {"elasticsearch": args.es, "index": index,
                   "service": args.service, "from": from_iso,
-                  "until": cutoff_iso}
+                  "before" if args.before else "until": cutoff_iso}
     meta = {"written": iso_millis(datetime.now(timezone.utc)),
             "requests": len(queries), "request_list": list_id,
             "source": source, "reads_only": args.reads_only}
+    if args.skip_refused_updates:
+        meta["refused_updates_left_out"] = sum(refused.values())
+        meta["updates_without_captured_status"] = unknown
     print(f"Request list  : {len(queries)} requests, id {list_id}", flush=True)
 
     if args.export_queries:

@@ -89,6 +89,11 @@ Then, per store:
 - `--from`, `--until` and `--index` select requests in Elasticsearch. A file is
   replayed as a whole: the tool stops when one of them is given together with
   `--queries-file`.
+- `--before` in place of `--until` leaves out the requests that started at
+  that very moment, so that a window which starts there does not hold them
+  again. Each request in the list carries the HTTP status the capture recorded
+  for it (`captured_status`), and `--skip-refused-updates` leaves out the
+  updates whose recorded status is not 2xx.
 - A timestamp without an offset is read as UTC. Kibana shows local time by
   default, so add the offset when copying from it: `2026-10-14T09:00:00+02:00`.
 - The capture writes one index per day (`http-log-YYYY.MM.DD`). With `--from`
@@ -501,6 +506,130 @@ Things to know:
   `--max-answer-mb` (default 128) are not parsed and count as not checked;
   `--no-answer-check` switches the signatures off altogether.
 - `python3 -m unittest` runs the tests.
+
+## Following the captured traffic, window after window
+
+`nearline.py` compares a candidate store with a replica of the live store on
+the traffic of the live store, a little behind it. Nothing is sent to the live
+store and nothing is put between it and its users: the script reads the
+capture, as a replay does.
+
+It takes the capture in windows. Per window it freezes the requests that
+started in it, replays that list on the replica (the baseline) and then on the
+candidate, one request at a time, compares the two with `compare_results.py`
+and writes one line with the outcome. The baseline is a replica because both
+stores must be asked at the same place in the stream of updates, and the live
+store has moved on by the time a window is replayed.
+
+1.  Seed the replica and the candidate from one copy of the data, and note the
+    moment that copy was taken. Check that both hold the same data:
+
+        compare_stores.py http://replica:8890/sparql http://candidate:7878/sparql --label-a replica --label-b candidate
+
+2.  Start from that moment, in a folder that keeps the state of this
+    comparison:
+
+        nearline.py --state /results/nearline --from 2026-12-11T09:00:00 \
+            --baseline http://replica:8890/sparql --candidate http://candidate:7878/sparql \
+            --baseline-options "--label 'virtuoso 1.3.1 replica'" \
+            --candidate-options "--union-default-graph --label 'oxigraph 0.5.13'" \
+            --state-check-every 12 --follow
+
+    Without `--follow` it stops when the next window is not old enough yet.
+    Run it again with the same folder, from cron for one, to go on where it
+    stopped; `--from` is only needed the first time. In the image of this
+    repository:
+
+        docker compose run --rm --entrypoint python3 sparql-replay /app/nearline.py --state /results/nearline ...
+
+3.  Read the totals at any time:
+
+        nearline.py --state /results/nearline --report
+
+What it does and keeps:
+
+- **Windows.** A window holds the requests with `--from <= event.start <
+  --before`, `--window` seconds long (default 300), so that two windows share
+  no request. `replay_sparql.py` has `--before` for this, next to `--until`,
+  which takes its own moment in.
+- **Lag.** A request is in the capture once it has been answered and indexed.
+  A window is only taken when it ended `--lag` seconds ago (default 600). Give
+  more than the longest request takes, or requests that are still running are
+  missed.
+- **Updates the live store refused are left out** (`--skip-refused-updates` of
+  `replay_sparql.py`, by the status in the capture). An update without a
+  recorded status is replayed, and counted.
+- **`windows.jsonl`** in the state folder gets one line per window: the counts
+  per verdict, timing, failures per kind, answers at a row limit, updates left
+  out, and per differing request its id in the capture, a hash of its text and
+  the size of both answers. It holds no query text, no answer and no message
+  of a store. `--keep-files` keeps the request list, the answers and the
+  replay output of every window under `kept/`; those do hold query text.
+- **An update that only one store took** is named in the line of its window,
+  and every later line says since which window the two stores hold different
+  data. `--stop-on-divergence` stops there.
+- **The count per graph.** `--state-check-every N` counts the triples per
+  graph on both stores after every N windows with requests, as
+  `compare_stores.py` does, and records in how many graphs the two differ, the
+  graphs by hash. It is one heavy query per store.
+- **Does the replica follow the live store?** The line "Baseline unlike the
+  live store" of the report counts requests that the live store accepted and
+  the replica did not, or the other way round. An update among them says that
+  the capture is not complete, or that the replica no longer holds the same
+  data. For the proof, stop at a quiet moment with `--until` and compare the
+  replica with the live store with `compare_stores.py`.
+- **A window that was not finished.** When the run is stopped inside a window,
+  one store may have received updates that the other has not. The next run
+  then stops and says so: seed both stores again, or go on with
+  `--accept-unfinished` and read every later difference with that in mind.
+  When a store could not be reached at all, nothing is lost: the next run
+  sends the window to the stores that have not had it.
+- **Reads only.** With `--reads-only` no update is replayed and neither store
+  changes. Both stores then keep the data they were seeded with, while the
+  live store moves on, so the answers drift away from what users got, but the
+  two stores stay comparable with each other. An unfinished window is simply
+  taken again. It is the way to start.
+- **Options for one side.** `--baseline-options` and `--candidate-options`
+  take options of `replay_sparql.py`, such as `--union-default-graph`,
+  `--header`, `--access-token` and `--label`.
+
+What it cannot show, and what to watch:
+
+- Requests go out one at a time, in the order they started. The timing is
+  that of a store with nothing else to do, not that of the live arrival
+  pattern, and a read that overlapped a write on the live store is replayed
+  before or after it.
+- The comparison is as complete as the capture. app-http-logger only
+  recognises a request as SPARQL when the response is
+  `application/sparql-results+json`; whatever reaches the live store another
+  way is never replayed, and the replica then falls behind the live store.
+  Its packetbeat also stops at `PACKETBEAT_MAX_MESSAGE_SIZE`, 100 KB by
+  default, so a larger request is captured cut short and is replayed as
+  something else than what the live store got. The recorded status of such a
+  request is the one the live store gave to the whole request.
+- Keep the replica, the candidate and this script out of the capture: no
+  logging label on their containers. A replica that is captured under the
+  service name of the live store gets its own traffic replayed.
+- Give each store an endpoint that takes reads and updates. On Oxigraph 0.5.13
+  that is `/sparql`; its `/query` refuses an update.
+- Put the state folder, the replica and the candidate on another disk than the
+  live store. `kept/` and the logs of a window grow with the traffic.
+
+`compare_stores.py A_URL B_URL` on its own counts the triples per named graph
+on two stores and lists the graphs that only one has or that have another
+count. `--explain N` adds the count per predicate for the first N graphs with
+another count, `--redact` prints hashes instead of names, and `--graph IRI`
+compares named graphs only. The six graphs that Virtuoso fills itself are left
+out when only one store has them. The exit status is 0 when every graph has the
+same count, 1 when not, 2 when the check could not be done.
+
+- The same count does not prove the same triples. Another count does prove a
+  difference, with one exception: a store that reads two notations of a
+  number as one value keeps one triple where another store keeps two.
+- A store with a row limit of its own cuts the list of graphs and names the
+  limit in `X-SPARQL-MaxRows`; the check then goes on in pages of that size.
+- Compare stores that are at rest. A store that changes between two pages can
+  shift a graph from one page to the other.
 
 ## Docker setup
 
