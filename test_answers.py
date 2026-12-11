@@ -9,12 +9,17 @@ import io
 import json
 import os
 import re
+import signal
+import socket
+import subprocess
 import sys
 import threading
 import tempfile
 import time
 import unittest
+import urllib.parse
 import urllib.request
+import concurrent.futures
 from unittest import mock
 
 import answers
@@ -302,6 +307,7 @@ class Signatures(unittest.TestCase):
         self.assertEqual(answers.error_class(400, "error at 1:23: expected ..."), "rejected")
         self.assertEqual(answers.error_class(403, "requires a valid access token"), "auth")
         self.assertEqual(answers.error_class(406, "accept header"), "not-acceptable")
+        self.assertEqual(answers.error_class(302, "a redirect to http://elsewhere/, not followed"), "redirect")
         self.assertEqual(answers.error_class(500, "custom function is not supported"), "server-error")
         self.assertEqual(answers.error_class(500, "Virtuoso 42000 Error The estimated execution time 900 (sec) "
                                                   "exceeds the limit of 400 (sec). SPARQL query: select"), "timeout")
@@ -350,6 +356,28 @@ class Verdicts(unittest.TestCase):
 
     def verdict(self, first, second, sparql="SELECT ?x WHERE { ?s ?p ?x }"):
         return compare_results.verdict(self.record(first, sparql=sparql), self.record(second, sparql=sparql))
+
+    def test_a_request_of_an_unknown_kind_is_not_timed_when_load_or_connections_differ(self):
+        # every replay sends it alone and over a new connection, so those settings do not reach it
+        row = {"x": iri("http://ex/a")}
+        files = {"a": self.record([row]),
+                 "b": dict(self.record([row], sparql="FROBNICATE <http://g/1>", kind="other"), _id="b", seq=2)}
+        plain, kept, four = {"concurrency": 1}, {"concurrency": 1, "keep_alive": True}, {"concurrency": 4}
+        for first, second, untimed in ((plain, plain, 0), (kept, kept, 0), (four, four, 0), ({}, None, 0),
+                                       (plain, kept, 1), (plain, four, 1), (four, {"concurrency": 8}, 1),
+                                       (four, dict(four, keep_alive=True), 1)):
+            result = compare_results.compare(dict(files), dict(files), first, second)
+            self.assertEqual((result["untimed_alone"], result["timing"]["reads"]), (untimed, 2 - untimed),
+                             (first, second))
+
+    def test_in_flight_is_the_time_in_requests_over_the_time_they_span(self):
+        def record(second, duration_ms):
+            return {"replayed_at": "2026-10-14T11:52:%06.3fZ" % second, "duration_ms": duration_ms}
+        self.assertAlmostEqual(compare_results.in_flight([record(0, 1000), record(0, 1000)]), 2.0)
+        self.assertAlmostEqual(compare_results.in_flight([record(0, 1000), record(1, 1000)]), 1.0)
+        self.assertAlmostEqual(compare_results.in_flight([record(0, 500), record(1.5, 500)]), 0.5)
+        self.assertIsNone(compare_results.in_flight([record(0, 1000), {"duration_ms": 5.0}]))
+        self.assertIsNone(compare_results.in_flight([]))
 
     def test_reads(self):
         a, b = {"x": iri("http://ex/a")}, {"x": iri("http://ex/b")}
@@ -1267,6 +1295,1399 @@ class ScopeEncoding(unittest.TestCase):
                                                  *arguments]), self.assertRaises(SystemExit) as stopped:
                 replay_sparql.main()
             self.assertIn(message, str(stopped.exception))
+
+
+class QuietServer(http.server.ThreadingHTTPServer):
+    """A test server that does not print the error when a client has gone away
+    before its answer was written, as stopped replays do."""
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass
+
+
+def child_processes(parent):
+    """The processes whose parent is ``parent`` and that have not ended."""
+    found = []
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                with open("/proc/%s/stat" % entry) as handle:
+                    state, parent_id = handle.read().rsplit(")", 1)[1].split()[:2]
+            except OSError:
+                continue  # ended while we looked
+            if int(parent_id) == parent and state != "Z":
+                found.append(int(entry))
+    return found
+
+
+def process_running(process_id):
+    try:
+        with open("/proc/%d/stat" % process_id) as handle:
+            return handle.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+_real_worker_start = replay_sparql._worker_start
+
+
+def start_a_worker_that_fails(settings):
+    """Starts a worker process as replay_sparql does, but its answer check
+    raises for an answer that holds the word boom."""
+    _real_worker_start(settings)
+    check = answers.answer_signature
+
+    def failing(form, status, content_type, body, **options):
+        if b"boom" in (body or b""):
+            raise RuntimeError("planted failure in a worker")
+        return check(form, status, content_type, body, **options)
+    answers.answer_signature = failing
+
+
+class SlowStore(http.server.BaseHTTPRequestHandler):
+    """A SPARQL endpoint that takes 40 ms per request (200 ms when the text says
+    slow, 5 s when it says sleepy), notes when each request came in and when its
+    answer was ready, and answers with one row that holds the text it was sent,
+    or with HTTP 400 when the text says refused."""
+    log = []
+    arrived = []  # the texts, as they come in
+    lock = threading.Lock()
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        fields = urllib.parse.parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode())
+        text = fields.get("query", fields.get("update"))[0]
+        started = time.monotonic()
+        with self.lock:
+            type(self).arrived.append(text)
+        time.sleep(5.0 if "sleepy" in text else 0.2 if "slow" in text else 0.04)
+        with self.lock:
+            type(self).log.append((text, started, time.monotonic()))
+        body = select([{"x": lit(text)}])
+        self.send_response(400 if "refused" in text else 200)
+        self.send_header("Content-Type", JSON)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class Concurrency(unittest.TestCase):
+    """One list, replayed one request at a time and four at a time."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.folder.cleanup)
+        server = QuietServer(("127.0.0.1", 0), SlowStore)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        cls.addClassCleanup(server.server_close)
+        cls.addClassCleanup(server.shutdown)
+        cls.target = "http://127.0.0.1:%d/sparql" % server.server_address[1]
+
+        def read(number, predicate="p"):
+            return {"_id": "r%02d" % number, "event_start": "2026-10-14T11:52:%02d.000Z" % number,
+                    "sparql": "SELECT ?s FROM <http://g/1> WHERE { ?s <http://ex/%s> %d }" % (predicate, number)}
+        # reads 1 to 6, an update, reads 7 to 12, a request of an unknown kind, reads 13 to 15
+        cls.requests = ([read(1, "slow")] + [read(number) for number in range(2, 7)]
+                        + [{"_id": "write", "sparql": "INSERT DATA { GRAPH <http://g/1> { <http://ex/s> <http://ex/p> 1 } }"}]
+                        + [read(number) for number in range(7, 13)]
+                        + [{"_id": "unknown", "sparql": "FROBNICATE <http://g/1>"}]
+                        + [read(number) for number in range(13, 16)])
+        cls.listing = os.path.join(cls.folder.name, "list.jsonl")
+        with open(cls.listing, "w", encoding="utf-8") as handle:
+            handle.write("".join(json.dumps(request) + "\n" for request in cls.requests))
+        graphs = os.path.join(cls.folder.name, "graphs.txt")
+        with open(graphs, "w", encoding="utf-8") as handle:
+            handle.write("http://ex/known-1\nhttp://ex/known-2\n")
+        cls.files, cls.outputs, cls.logs = {}, {}, {}
+        for workers in (1, 4):
+            cls.files[workers] = os.path.join(cls.folder.name, "results.%d.jsonl" % workers)
+            SlowStore.log.clear()
+            cls.outputs[workers] = cls.run_tool(
+                "--queries-file", cls.listing, "--target", cls.target, "--results-file", cls.files[workers],
+                "--concurrency", str(workers), "--scope-encoding", "filter", "--pad-scope", "1",
+                "--pad-graphs", graphs, "--label", "%d at a time" % workers)
+            cls.logs[workers] = SlowStore.log[1:]  # after the probe
+
+    @staticmethod
+    def run_tool(*arguments):
+        output = io.StringIO()
+        with mock.patch.object(sys, "argv", ["replay_sparql.py", *arguments]), contextlib.redirect_stdout(output):
+            replay_sparql.main()
+        return output.getvalue()
+
+    def test_reads_overlap_and_other_requests_run_alone(self):
+        def most_in_flight(log):
+            return max(sum(1 for _, started, ready in log if started <= moment < ready) for _, moment, _ in log)
+
+        log = self.logs[4]
+        self.assertEqual(len(log), len(self.requests))
+        self.assertEqual(most_in_flight(self.logs[1]), 1)
+        self.assertLessEqual(most_in_flight(log), 4)
+        self.assertGreaterEqual(most_in_flight(log), 3)
+        (_, write_started, write_ready), = [entry for entry in log if entry[0].startswith("INSERT DATA")]
+        (_, unknown_started, unknown_ready), = [entry for entry in log if entry[0].startswith("FROBNICATE")]
+        reads = 0
+        for text, started, ready in log:
+            if text.startswith("SELECT"):
+                reads += 1
+                number = int(re.search(r"<http://ex/(?:p|slow)> (\d+)", text).group(1))
+                if number <= 6:  # before the update in the list: answered before the update was sent
+                    self.assertLessEqual(ready, write_started, text)
+                elif number <= 12:
+                    self.assertGreaterEqual(started, write_ready, text)
+                    self.assertLessEqual(ready, unknown_started, text)
+                else:
+                    self.assertGreaterEqual(started, unknown_ready, text)
+        self.assertEqual(reads, 15)
+
+    def test_records_are_those_of_a_sequential_replay_in_list_order(self):
+        one, one_meta = compare_results.load(self.files[1])
+        four, meta = compare_results.load(self.files[4])
+        self.assertEqual(meta["concurrency"], 4)
+        self.assertEqual(list(four), [request["_id"] for request in self.requests])  # the slow first read included
+        self.assertEqual([record["seq"] for record in four.values()], list(range(1, len(self.requests) + 1)))
+        for key, record in four.items():
+            self.assertEqual(list(record), list(one[key]), key)  # the same fields in the same order
+            for field in record:
+                if field not in ("replayed_at", "duration_ms"):
+                    self.assertEqual(record[field], one[key][field], (key, field))
+        self.assertEqual(four["r02"]["sparql"], self.requests[1]["sparql"])
+        self.assertEqual((four["r02"]["scope"], four["r02"]["padded"], four["r02"]["rows"]), ("rewritten", True, 1))
+        # the store answers with the text it was sent, so equal answers mean the workers sent the same texts
+        result = compare_results.compare(one, four, one_meta, meta)
+        self.assertEqual(result["reads"], {compare_results.IDENTICAL: 16})  # the unknown kind counts as a read
+        # but it ran alone with four at a time, so it is not timed with the reads that overlapped
+        self.assertEqual((result["timing"]["reads"], result["untimed_alone"]), (15, 1))
+        self.assertEqual(compare_results.compare(four, four, meta, meta)["timing"]["reads"], 16)
+
+    def test_report_gives_throughput_and_requests_in_flight(self):
+        output = self.outputs[4]
+        self.assertIn("Queries       : 17 replayed with up to 4 at a time (in file order; "
+                      "2 requests that are not reads ran alone)", output)
+        wall, rate, flying = (float(re.search(pattern, output).group(1)) for pattern in (
+            r"Wall time     : ([\d.]+) s", r"Throughput    : ([\d.]+) requests/s", r"In flight     : ([\d.]+) requests"))
+        self.assertAlmostEqual(rate, 17 / wall, delta=17 / wall * 0.2)  # both are rounded to one decimal
+        self.assertGreater(flying, 1.2)
+        self.assertLessEqual(flying, 4)
+        self.assertIn("Answer check  : 0.0 s (added up over the workers, which spend it between their requests, "
+                      "within the wall time)", output)
+        self.assertIn("Queries       : 17 replayed sequentially (in file order)", self.outputs[1])
+        self.assertNotIn("Throughput", self.outputs[1])
+        self.assertNotIn("In flight", self.outputs[1])
+
+    def test_comparison_names_the_number_of_requests_at_a_time(self):
+        output = io.StringIO()
+        with mock.patch.object(sys, "argv", ["compare_results.py", self.files[1], self.files[4]]), \
+                contextlib.redirect_stdout(output):
+            compare_results.main()
+        report = output.getvalue()
+        self.assertIn("scope padded with 1 graphs from %s, up to 4 requests at a time, "
+                      % os.path.join(self.folder.name, "graphs.txt"), report)
+        self.assertNotIn("up to 1 requests", report)
+        flying = float(re.search(r"up to 4 requests at a time, ([\d.]+) in flight on average", report).group(1))
+        self.assertGreater(flying, 1.2)
+        self.assertLessEqual(flying, 4)
+        self.assertIn("Note      : the two replays ran with a different number of requests at a time (1 and 4).", report)
+        self.assertIn("Note      : 1 request of an unknown kind is left out of the timing tables", report)
+        output = io.StringIO()
+        with mock.patch.object(sys, "argv", ["compare_results.py", self.files[4], self.files[4]]), \
+                contextlib.redirect_stdout(output):
+            compare_results.main()
+        self.assertNotIn("different number of requests", output.getvalue())
+
+    def test_a_worker_that_stops_ends_the_replay(self):
+        start_workers = replay_sparql.start_workers
+
+        def start_and_lose_one(settings, count):
+            pool = start_workers(settings, count)
+            next(iter(pool._processes.values())).kill()
+            return pool
+        results = os.path.join(self.folder.name, "stopped.jsonl")
+        with mock.patch.object(replay_sparql, "start_workers", start_and_lose_one), \
+                self.assertRaises(SystemExit) as stopped:
+            self.run_tool("--queries-file", self.listing, "--target", self.target, "--results-file", results,
+                          "--concurrency", "2")
+        self.assertIn("A worker process stopped unexpectedly", str(stopped.exception))
+        with open(results, encoding="utf-8") as handle:
+            self.assertIn("_meta", json.loads(handle.readline()))  # the file was closed with what there was
+
+    @unittest.skipUnless(os.path.isdir("/proc/self"), "needs /proc to find the worker processes")
+    def test_workers_end_when_the_replay_is_killed(self):
+        children, running = child_processes, process_running
+        listing = os.path.join(self.folder.name, "long.jsonl")
+        with open(listing, "w", encoding="utf-8") as handle:
+            for number in range(60):  # 200 ms each: the replay is still busy when it is killed
+                handle.write(json.dumps({"_id": "s%02d" % number,
+                                         "sparql": "SELECT ?s WHERE { ?s <http://ex/slow> %d }" % number}) + "\n")
+        replay = subprocess.Popen(
+            [sys.executable, replay_sparql.__file__, "--queries-file", listing, "--target", self.target,
+             "--concurrency", "2"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 20
+            workers = []
+            while len(workers) < 3 and time.monotonic() < deadline:  # two workers and multiprocessing's tracker
+                time.sleep(0.05)
+                workers = children(replay.pid)
+            self.assertGreaterEqual(len(workers), 3)
+            time.sleep(0.5)  # let them start on their requests
+            replay.kill()    # nothing in the replay gets to run after this
+            replay.wait()
+            deadline = time.monotonic() + 10
+            while any(running(worker) for worker in workers) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            left = [worker for worker in workers if running(worker)]
+            for worker in left:
+                os.kill(worker, signal.SIGKILL)
+            self.assertEqual(left, [])
+        finally:
+            if replay.poll() is None:
+                replay.kill()
+                replay.wait()
+
+    @unittest.skipUnless(os.path.isdir("/proc/self"), "needs /proc to find the worker processes")
+    def test_a_stopped_replay_keeps_what_was_answered_and_leaves_no_worker(self):
+        # The first read takes 5 s. The 20 after it are answered meanwhile, and
+        # wait for it before they can be written in list order.
+        listing = os.path.join(self.folder.name, "stopped-list.jsonl")
+        results = os.path.join(self.folder.name, "stopped-results.jsonl")
+        reads = [{"_id": "q00", "sparql": "SELECT ?s WHERE { ?s <http://ex/sleepy-stop> 0 }"}] + [
+            {"_id": "q%02d" % number, "sparql": "SELECT ?s WHERE { ?s <http://ex/stop-test> %d }" % number}
+            for number in range(1, 21)]
+        with open(listing, "w", encoding="utf-8") as handle:
+            handle.write("".join(json.dumps(read) + "\n" for read in reads))
+        replay = subprocess.Popen(
+            [sys.executable, replay_sparql.__file__, "--queries-file", listing, "--target", self.target,
+             "--concurrency", "3", "--results-file", results],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True,
+            # Ctrl-C as in a terminal, also when the tests run where SIGINT is ignored
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        try:
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and sum(
+                    1 for text, *_ in list(SlowStore.log) if "stop-test" in text) < 20:
+                time.sleep(0.02)
+            time.sleep(0.3)  # the answers reach the replay
+            workers = child_processes(replay.pid)
+            self.assertGreaterEqual(len(workers), 3)
+            os.killpg(replay.pid, signal.SIGINT)  # what Ctrl-C sends: the whole group
+            stopped = time.monotonic()
+            _, errors = replay.communicate(timeout=20)
+            self.assertLess(time.monotonic() - stopped, 2.0)  # it does not wait for the 5 s read
+            deadline = time.monotonic() + 5
+            while any(process_running(worker) for worker in workers) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual([worker for worker in workers if process_running(worker)], [])
+            self.assertNotIn("Process SpawnProcess", errors)  # the workers leave Ctrl-C to the replay
+        finally:
+            if replay.poll() is None:
+                os.killpg(replay.pid, signal.SIGKILL)
+                replay.wait()
+        with open(results, encoding="utf-8") as handle:
+            lines = [json.loads(line) for line in handle]
+        self.assertIn("_meta", lines[0])
+        records = lines[1:]
+        # what was answered is kept, in list order, without the read that had no answer yet
+        self.assertEqual([record["_id"] for record in records], ["q%02d" % number for number in range(1, 21)])
+        for record in records:
+            self.assertEqual(record["sparql"], reads[record["seq"] - 1]["sparql"])
+            self.assertIsInstance(record["duration_ms"], float)
+            self.assertEqual(record["rows"], 1)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self"), "needs /proc to find the worker processes")
+    def test_a_second_interrupt_does_not_cut_the_clean_up_short(self):
+        # timeout -s INT sends its signal to the replay and then once more to the replay's
+        # process group; a second Ctrl-C does the same. Neither may lose the 20 answers
+        # that wait for the slow first read.
+        listing = os.path.join(self.folder.name, "twice-list.jsonl")
+        results = os.path.join(self.folder.name, "twice-results.jsonl")
+        reads = [{"_id": "q00", "sparql": "SELECT ?s WHERE { ?s <http://ex/sleepy-twice> 0 }"}] + [
+            {"_id": "q%02d" % number, "sparql": "SELECT ?s WHERE { ?s <http://ex/twice-test> %d }" % number}
+            for number in range(1, 21)]
+        with open(listing, "w", encoding="utf-8") as handle:
+            handle.write("".join(json.dumps(read) + "\n" for read in reads))
+        replay = subprocess.Popen(
+            [sys.executable, replay_sparql.__file__, "--queries-file", listing, "--target", self.target,
+             "--concurrency", "3", "--results-file", results],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True,
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        try:
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and sum(
+                    1 for text, *_ in list(SlowStore.log) if "twice-test" in text) < 20:
+                time.sleep(0.02)
+            time.sleep(0.3)  # the answers reach the replay
+            workers = child_processes(replay.pid)
+            os.kill(replay.pid, signal.SIGINT)
+            stopped = time.monotonic()
+            while replay.poll() is None and time.monotonic() - stopped < 5:  # more, all through the clean-up
+                try:
+                    os.killpg(replay.pid, signal.SIGINT)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.001)
+            _, errors = replay.communicate(timeout=20)
+            self.assertLess(time.monotonic() - stopped, 2.0)
+            self.assertNotIn("During handling of the above exception", errors)
+            deadline = time.monotonic() + 5
+            while any(process_running(worker) for worker in workers) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual([worker for worker in workers if process_running(worker)], [])
+        finally:
+            if replay.poll() is None:
+                os.killpg(replay.pid, signal.SIGKILL)
+                replay.wait()
+        with open(results, encoding="utf-8") as handle:
+            records = [json.loads(line) for line in handle][1:]
+        self.assertEqual([record["_id"] for record in records], ["q%02d" % number for number in range(1, 21)])
+
+    def test_an_interrupt_during_the_clean_up_is_ignored(self):
+        # The same as above, in this process and without timing luck: the second interrupt
+        # arrives while the workers are being stopped.
+        listing = os.path.join(self.folder.name, "again-list.jsonl")
+        results = os.path.join(self.folder.name, "again-results.jsonl")
+        reads = [{"_id": "q00", "sparql": "SELECT ?s WHERE { ?s <http://ex/sleepy-again> 0 }"}] + [
+            {"_id": "q%02d" % number, "sparql": "SELECT ?s WHERE { ?s <http://ex/again-test> %d }" % number}
+            for number in range(1, 21)]
+        with open(listing, "w", encoding="utf-8") as handle:
+            handle.write("".join(json.dumps(read) + "\n" for read in reads))
+
+        def interrupt_once_answered():
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and sum(
+                    1 for text, *_ in list(SlowStore.log) if "again-test" in text) < 20:
+                time.sleep(0.02)
+            time.sleep(0.3)  # the answers reach the replay
+            os.kill(os.getpid(), signal.SIGINT)
+
+        real_stop_workers = replay_sparql.stop_workers
+
+        def stop_workers_interrupted_again(pool):
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(0.1)  # Python acts on a signal between two steps of this thread
+            real_stop_workers(pool)
+
+        before = signal.signal(signal.SIGINT, signal.default_int_handler)  # as in a terminal
+        try:
+            threading.Thread(target=interrupt_once_answered, daemon=True).start()
+            with mock.patch.object(replay_sparql, "stop_workers", stop_workers_interrupted_again), \
+                    mock.patch.object(sys, "argv", ["replay_sparql.py", "--queries-file", listing, "--target",
+                                                    self.target, "--concurrency", "3", "--results-file", results]), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(KeyboardInterrupt):
+                    replay_sparql.main()
+            self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+        finally:
+            signal.signal(signal.SIGINT, before)
+        with open(results, encoding="utf-8") as handle:
+            records = [json.loads(line) for line in handle][1:]
+        self.assertEqual([record["_id"] for record in records], ["q%02d" % number for number in range(1, 21)])
+
+    def test_main_leaves_the_interrupt_handler_as_it_found_it(self):
+        listing = os.path.join(self.folder.name, "handler-list.jsonl")
+        with open(listing, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"_id": "q1", "sparql": "SELECT ?s WHERE { ?s <http://ex/handler> 1 }"}) + "\n")
+        before = signal.getsignal(signal.SIGINT)
+        with mock.patch.object(sys, "argv", ["replay_sparql.py", "--queries-file", listing, "--target", self.target]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            replay_sparql.main()
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+
+    def test_a_worker_that_raises_stops_the_replay_with_its_error(self):
+        listing = os.path.join(self.folder.name, "boom-list.jsonl")
+        results = os.path.join(self.folder.name, "boom-results.jsonl")
+        with open(listing, "w", encoding="utf-8") as handle:
+            for number in range(10):
+                word = "boom" if number == 4 else "p"
+                handle.write(json.dumps({"_id": "b%02d" % number,
+                                         "sparql": "SELECT ?s WHERE { ?s <http://ex/%s> %d }" % (word, number)}) + "\n")
+        with mock.patch.object(replay_sparql, "_worker_start", start_a_worker_that_fails), \
+                self.assertRaises(RuntimeError) as failed:
+            self.run_tool("--queries-file", listing, "--target", self.target, "--results-file", results,
+                          "--concurrency", "3")
+        self.assertIn("planted failure in a worker", str(failed.exception))
+        with open(results, encoding="utf-8") as handle:
+            records = [json.loads(line) for line in handle][1:]
+        self.assertNotIn("b04", [record["_id"] for record in records])
+        self.assertEqual([record["seq"] for record in records], sorted(record["seq"] for record in records))
+
+    def test_concurrency_is_one_or_more(self):
+        with self.assertRaises(SystemExit) as stopped:
+            self.run_tool("--queries-file", self.listing, "--target", self.target, "--concurrency", "0")
+        self.assertIn("--concurrency", str(stopped.exception))
+
+
+class StopSignals(unittest.TestCase):
+    """What the handler of SIGINT and SIGTERM does, without a replay around it."""
+
+    @staticmethod
+    def raised_by(stop, signum):
+        """What the handler raises for this signal, or None. A KeyboardInterrupt
+        that the handler should not raise must fail a test, not end the test run."""
+        try:
+            stop(signum, None)
+        except BaseException as raised:
+            return raised
+        return None
+
+    def test_a_signal_outside_a_request_is_noted_and_raises_nothing(self):
+        stop = replay_sparql.Stop()
+        stop.check()  # nothing asked for a stop
+        woken = []
+        stop.wake = lambda: woken.append(True)
+        self.assertIsNone(self.raised_by(stop, signal.SIGINT))
+        self.assertEqual((stop.signum, woken), (signal.SIGINT, [True]))
+        with self.assertRaises(KeyboardInterrupt):
+            stop.check()
+        # timeout(1) signals twice, and a second Ctrl-C comes easily: nothing more happens
+        self.assertIsNone(self.raised_by(stop, signal.SIGINT))
+        self.assertIsNone(self.raised_by(stop, signal.SIGTERM))
+        self.assertEqual((stop.signum, woken), (signal.SIGINT, [True]))
+
+    def test_a_signal_inside_a_sequential_request_ends_it(self):
+        stop = replay_sparql.Stop()
+        stop.in_request = True
+        self.assertIsInstance(self.raised_by(stop, signal.SIGINT), KeyboardInterrupt)
+        # the second of a pair, while the first still ends the request
+        self.assertIsNone(self.raised_by(stop, signal.SIGINT))
+        stop = replay_sparql.Stop()
+        stop.in_request = True
+        ended = self.raised_by(stop, signal.SIGTERM)
+        self.assertIsInstance(ended, SystemExit)
+        self.assertEqual(ended.code, 128 + signal.SIGTERM)
+
+    def test_a_later_signal_ends_a_replay_that_has_not_begun_to_stop(self):
+        stop = replay_sparql.Stop()
+        self.assertIsNone(self.raised_by(stop, signal.SIGTERM))
+        stop.at -= stop.GRACE - 0.5
+        self.assertIsNone(self.raised_by(stop, signal.SIGINT))  # too soon after the first
+        stop.at -= 0.5
+        # what the first signal stands for
+        self.assertIsInstance(self.raised_by(stop, signal.SIGINT), SystemExit)
+        # the replay stops now: no signal may cut that short
+        self.assertIsNone(self.raised_by(stop, signal.SIGINT))
+        self.assertIsNone(self.raised_by(stop, signal.SIGTERM))
+
+    def test_no_signal_ends_a_replay_that_has_begun_to_stop(self):
+        stop = replay_sparql.Stop()
+        self.assertIsNone(self.raised_by(stop, signal.SIGINT))
+        with self.assertRaises(KeyboardInterrupt):
+            stop.check()  # the replay stops here and keeps what was answered
+        stop.at -= stop.GRACE + 1
+        self.assertIsNone(self.raised_by(stop, signal.SIGINT))
+        self.assertIsNone(self.raised_by(stop, signal.SIGTERM))
+        stop = replay_sparql.Stop()
+        stop.in_request = True
+        # a sequential replay stops inside its request
+        self.assertIsInstance(self.raised_by(stop, signal.SIGINT), KeyboardInterrupt)
+        stop.at -= stop.GRACE + 1
+        self.assertIsNone(self.raised_by(stop, signal.SIGINT))
+
+
+def terminal_signals():
+    """SIGINT and SIGTERM as a terminal gives them to a program, also when the
+    tests run where one of them is ignored."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
+class SlowStoreCase(unittest.TestCase):
+    """A SlowStore to replay against, and a folder for request lists and results."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.folder.cleanup)
+        server = QuietServer(("127.0.0.1", 0), SlowStore)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        cls.addClassCleanup(server.server_close)
+        cls.addClassCleanup(server.shutdown)
+        cls.target = "http://127.0.0.1:%d/sparql" % server.server_address[1]
+
+    def listing(self, name, texts):
+        """Writes a request list with these texts; returns its path and a path for the results."""
+        path = os.path.join(self.folder.name, name + ".jsonl")
+        with open(path, "w", encoding="utf-8") as handle:
+            for number, text in enumerate(texts, 1):
+                handle.write(json.dumps({"_id": "%s-%02d" % (name, number), "sparql": text}) + "\n")
+        return path, os.path.join(self.folder.name, name + ".results.jsonl")
+
+    @staticmethod
+    def numbers(results):
+        """The place in the list of every record in a results file, in the order of the file."""
+        with open(results, encoding="utf-8") as handle:
+            return [json.loads(line)["seq"] for line in list(handle)[1:]]
+
+    @staticmethod
+    def answered(word):
+        """How many requests with this word in their text the store has answered."""
+        return sum(1 for text, *_ in list(SlowStore.log) if word in text)
+
+    @staticmethod
+    def wait_until(condition, seconds=20):
+        deadline = time.monotonic() + seconds
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return condition()
+
+    def replay_here(self, listing, results, *options, expect):
+        """Replays in this process, with the signal handlers a terminal gives a
+        program; returns what ended the replay and what it wrote to stderr."""
+        defaults = {signal.SIGINT: signal.default_int_handler, signal.SIGTERM: signal.SIG_DFL}
+        before = {signum: signal.signal(signum, handler) for signum, handler in defaults.items()}
+        errors = io.StringIO()
+        ended = None
+        try:
+            with mock.patch.object(sys, "argv", ["replay_sparql.py", "--queries-file", listing, "--target",
+                                                 self.target, "--results-file", results, *options]), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+                try:
+                    replay_sparql.main()
+                except BaseException as raised:  # a KeyboardInterrupt in the wrong place fails a test, not the run
+                    ended = raised
+            if not isinstance(ended, expect):
+                self.fail("the replay ended with %r, not with %s" % (ended, expect.__name__))
+            for signum, handler in defaults.items():
+                self.assertIs(signal.getsignal(signum), handler)  # main leaves them as it found them
+        finally:
+            for signum, handler in before.items():
+                signal.signal(signum, handler)
+        return ended, errors.getvalue()
+
+    def run_tool(self, *arguments):
+        output = io.StringIO()
+        with mock.patch.object(sys, "argv", ["replay_sparql.py", "--target", self.target, *arguments]), \
+                contextlib.redirect_stdout(output):
+            replay_sparql.main()
+        return output.getvalue()
+
+
+class Stopping(SlowStoreCase):
+    """A replay that is stopped while its main thread is busy, by SIGTERM, or
+    by the loss of a worker keeps what was answered."""
+
+    def one_fast_then_slow(self, word):
+        """Twelve reads: the first takes 40 ms, the others 200 ms. With two workers and
+        two more reads handed out ahead of them, the first read is the first answer."""
+        return (["SELECT ?s WHERE { ?s <http://ex/%s> 1 }" % word]
+                + ["SELECT ?s WHERE { ?s <http://ex/%s-slow> %d }" % (word, number) for number in range(2, 13)])
+
+    def test_a_signal_while_an_answer_is_written_loses_nothing(self):
+        # The signal comes while the replay writes the first record. The three reads behind
+        # it have been answered by then and have not been collected; the fifth was not sent.
+        listing, results = self.listing("busy", self.one_fast_then_slow("busy"))
+        line = replay_sparql.result_line
+
+        def line_with_a_signal(record):
+            if record["seq"] == 1:
+                self.wait_until(lambda: self.answered("ex/busy") >= 4)
+                time.sleep(0.3)  # the answers reach the replay
+                os.kill(os.getpid(), signal.SIGINT)
+                time.sleep(0.1)  # Python acts on a signal between two steps of this thread
+            return line(record)
+
+        start_workers = replay_sparql.start_workers
+        handed_out = []
+
+        def start_and_note_the_hand_outs(settings, count):
+            pool = start_workers(settings, count)
+            submit = pool.submit
+
+            def noting(function, seq, query):
+                handed_out.append(seq)
+                return submit(function, seq, query)
+            pool.submit = noting
+            return pool
+
+        with mock.patch.object(replay_sparql, "result_line", line_with_a_signal), \
+                mock.patch.object(replay_sparql, "start_workers", start_and_note_the_hand_outs):
+            _, errors = self.replay_here(listing, results, "--concurrency", "2", expect=KeyboardInterrupt)
+        self.assertEqual(self.numbers(results), [1, 2, 3, 4])
+        self.assertIn("Stopped by SIGINT after 4 of 12 requests had been answered.", errors)
+        self.assertEqual(handed_out, [1, 2, 3, 4])  # nothing was handed out after the signal
+
+    def test_signals_while_a_backlog_is_written_lose_nothing(self):
+        # The first read takes 200 ms and the others 40 ms, so some wait for the first and are
+        # then written in one go. A signal comes while the first of them is written, and
+        # another while the third is: that one is late enough to end a replay which has not
+        # begun to stop, and would then lose the record being written.
+        listing, results = self.listing("backlog", ["SELECT ?s WHERE { ?s <http://ex/backlog-slow> 1 }"] + [
+            "SELECT ?s WHERE { ?s <http://ex/backlog> %d }" % number for number in range(2, 13)])
+        line = replay_sparql.result_line
+
+        def line_with_a_signal(record):
+            if record["seq"] in (1, 3):
+                os.kill(os.getpid(), signal.SIGINT)
+                time.sleep(0.1)  # Python acts on a signal between two steps of this thread
+            return line(record)
+
+        with mock.patch.object(replay_sparql, "result_line", line_with_a_signal), \
+                mock.patch.object(replay_sparql.Stop, "GRACE", 0.0):
+            self.replay_here(listing, results, "--concurrency", "2", expect=KeyboardInterrupt)
+        kept = self.numbers(results)
+        self.assertGreaterEqual(len(kept), 5)  # the four that waited, at least
+        self.assertEqual(kept, list(range(1, len(kept) + 1)))
+
+    def test_an_error_while_a_record_is_written_keeps_the_other_answers(self):
+        listing, results = self.listing("broke", self.one_fast_then_slow("broke"))
+        line = replay_sparql.result_line
+
+        def line_that_fails_once(record):
+            if record["seq"] == 1:
+                self.wait_until(lambda: self.answered("ex/broke") >= 4)
+                time.sleep(0.3)  # the answers reach the replay
+                raise OSError("planted: no room for the first record")
+            return line(record)
+
+        with mock.patch.object(replay_sparql, "result_line", line_that_fails_once):
+            ended, errors = self.replay_here(listing, results, "--concurrency", "2", expect=OSError)
+        self.assertIn("planted", str(ended))
+        self.assertEqual(self.numbers(results), [2, 3, 4])
+        self.assertNotIn("Stopped by", errors)
+
+    def test_a_worker_that_is_killed_keeps_the_answers_that_waited(self):
+        # the first read takes 5 s; the 20 behind it wait for it when a worker is killed
+        listing, results = self.listing("lost", ["SELECT ?s WHERE { ?s <http://ex/sleepy-lost> 0 }"] + [
+            "SELECT ?s WHERE { ?s <http://ex/lost> %d }" % number for number in range(1, 21)])
+        start_workers = replay_sparql.start_workers
+
+        def start_and_kill_one_later(settings, count):
+            pool = start_workers(settings, count)
+
+            def kill_one():
+                self.wait_until(lambda: self.answered("ex/lost") >= 20)
+                time.sleep(0.3)  # the answers reach the replay
+                next(iter(pool._processes.values())).kill()
+            threading.Thread(target=kill_one, daemon=True).start()
+            return pool
+
+        with mock.patch.object(replay_sparql, "start_workers", start_and_kill_one_later):
+            ended, _ = self.replay_here(listing, results, "--concurrency", "3", expect=SystemExit)
+        self.assertIn("A worker process stopped unexpectedly after 20 of 21 requests had been answered", str(ended))
+        self.assertEqual(self.numbers(results), list(range(2, 22)))
+
+    @unittest.skipUnless(os.path.isdir("/proc/self"), "needs /proc to find the worker processes")
+    def test_a_replay_that_is_terminated_keeps_what_was_answered(self):
+        # kill and docker stop send SIGTERM to the replay alone. timeout(1) without -s INT sends
+        # it to the replay's process group as well, which ends the workers at once.
+        for to, send in (("alone", os.kill), ("group", os.killpg)):
+            with self.subTest(to=to):
+                word = "ex/term-%s" % to
+                listing, results = self.listing("term-" + to, ["SELECT ?s WHERE { ?s <http://ex/sleepy-term> 0 }"] + [
+                    "SELECT ?s WHERE { ?s <http://%s> %d }" % (word, number) for number in range(1, 21)])
+                replay = subprocess.Popen(
+                    [sys.executable, replay_sparql.__file__, "--queries-file", listing, "--target", self.target,
+                     "--concurrency", "3", "--results-file", results],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                    preexec_fn=terminal_signals)
+                try:
+                    self.assertTrue(self.wait_until(lambda: self.answered(word) >= 20))
+                    time.sleep(0.3)  # the answers reach the replay
+                    workers = child_processes(replay.pid)
+                    self.assertGreaterEqual(len(workers), 3)
+                    send(replay.pid, signal.SIGTERM)
+                    stopped = time.monotonic()
+                    _, errors = replay.communicate(timeout=20)
+                    self.assertLess(time.monotonic() - stopped, 2.0)  # it does not wait for the 5 s read
+                    self.wait_until(lambda: not any(process_running(worker) for worker in workers), 5)
+                    self.assertEqual([worker for worker in workers if process_running(worker)], [])
+                finally:
+                    if replay.poll() is None:
+                        os.killpg(replay.pid, signal.SIGKILL)
+                        replay.wait()
+                self.assertEqual(replay.returncode, 128 + signal.SIGTERM)
+                self.assertIn("Stopped by SIGTERM after 20 of 21 requests had been answered.", errors)
+                self.assertNotIn("Traceback", errors)
+                self.assertEqual(self.numbers(results), list(range(2, 22)))
+
+    def test_a_sequential_replay_ends_the_request_in_flight_and_keeps_those_before(self):
+        for signum, expect in ((signal.SIGINT, KeyboardInterrupt), (signal.SIGTERM, SystemExit)):
+            with self.subTest(signal=signum.name):
+                word = "ex/one-by-one-%s" % signum.name.lower()
+                listing, results = self.listing("one-by-one-" + signum.name, [
+                    "SELECT ?s WHERE { ?s <http://%s> 1 }" % word, "SELECT ?s WHERE { ?s <http://%s> 2 }" % word,
+                    "SELECT ?s WHERE { ?s <http://%s-sleepy> 3 }" % word, "SELECT ?s WHERE { ?s <http://%s> 4 }" % word])
+
+                def signal_during_the_third():
+                    self.wait_until(lambda: any(word + "-sleepy" in text for text in list(SlowStore.arrived)))
+                    time.sleep(0.2)
+                    if signal.getsignal(signum) == signal.SIG_DFL:
+                        return  # nothing handles it: it would end the test run. The replay now ends by itself.
+                    os.kill(os.getpid(), signum)
+                threading.Thread(target=signal_during_the_third, daemon=True).start()
+                started = time.monotonic()
+                ended, errors = self.replay_here(listing, results, expect=expect)
+                self.assertLess(time.monotonic() - started, 3.0)  # it does not wait for the 5 s read
+                if signum == signal.SIGTERM:
+                    self.assertEqual(ended.code, 128 + signal.SIGTERM)
+                self.assertEqual(self.numbers(results), [1, 2])
+                self.assertIn("Stopped by %s after 2 of 4 requests had been answered." % signum.name, errors)
+
+    def test_a_signal_between_two_sequential_requests_stops_before_the_next(self):
+        listing, results = self.listing("between", [
+            "SELECT ?s WHERE { ?s <http://ex/between> %d }" % number for number in range(1, 6)])
+        line = replay_sparql.result_line
+
+        def line_with_a_signal(record):
+            if record["seq"] == 2:
+                os.kill(os.getpid(), signal.SIGINT)
+                time.sleep(0.1)  # Python acts on a signal between two steps of this thread
+            return line(record)
+
+        with mock.patch.object(replay_sparql, "result_line", line_with_a_signal):
+            self.replay_here(listing, results, expect=KeyboardInterrupt)
+        self.assertEqual(self.numbers(results), [1, 2])  # the second is kept
+        self.assertEqual(self.answered("ex/between"), 2)  # and the third was not sent
+
+    def test_a_replay_that_ends_keeps_no_handler(self):
+        listing, results = self.listing("handlers", ["SELECT ?s WHERE { ?s <http://ex/handlers> 1 }"])
+        for options in ((), ("--concurrency", "2")):
+            before = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
+            self.run_tool("--queries-file", listing, "--results-file", results, *options)
+            self.assertEqual({signum: signal.getsignal(signum) for signum in before}, before)
+            self.assertEqual(self.numbers(results), [1])
+
+
+class LoadFigures(SlowStoreCase):
+    """What the report of a replay with several requests at a time counts."""
+
+    def figures(self, output):
+        return [float(re.search(pattern, output).group(1)) for pattern in (
+            r"Wall time     : (-?[\d.]+) s", r"Throughput    : ([\d.]+) requests/s",
+            r"In flight     : ([\d.]+) requests")]
+
+    def test_throughput_counts_what_succeeded_and_a_duration_leaves_out_the_wait_for_a_worker(self):
+        # twelve reads of 200 ms, two at a time and two more handed out ahead; every third is refused
+        listing, results = self.listing("figures", [
+            "SELECT ?s WHERE { ?s <http://ex/slow-%s> %d }" % ("refused" if number % 3 == 0 else "fine", number)
+            for number in range(1, 13)])
+        output = self.run_tool("--queries-file", listing, "--results-file", results, "--concurrency", "2")
+        wall, rate, _ = self.figures(output)
+        self.assertIn("Errors        : 4", output)
+        self.assertIn("the 4 that failed are not counted", output)
+        self.assertAlmostEqual(rate, 8 / wall, delta=8 / wall * 0.15)
+        with open(results, encoding="utf-8") as handle:
+            durations = sorted(json.loads(line)["duration_ms"] for line in list(handle)[1:])
+        self.assertGreaterEqual(durations[0], 200)
+        # measured by the worker around the request; from the hand-out on it would be 400 ms for most
+        self.assertLess(durations[len(durations) // 2], 300)
+
+    def test_throughput_and_in_flight_count_every_kind_of_request(self):
+        # four updates of 200 ms, each alone, and two reads of 40 ms
+        listing, results = self.listing("kinds", [
+            "INSERT DATA { GRAPH <http://g/1> { <http://ex/s> <http://ex/slow-write> %d } }" % number
+            for number in range(1, 5)] + ["SELECT ?s WHERE { ?s <http://ex/after-writes> %d }" % number
+                                          for number in (1, 2)])
+        output = self.run_tool("--queries-file", listing, "--results-file", results, "--concurrency", "2")
+        wall, rate, flying = self.figures(output)
+        self.assertAlmostEqual(rate, 6 / wall, delta=6 / wall * 0.2)
+        self.assertGreater(flying, 0.7)  # the reads alone would make it 0.1
+
+    def test_a_duration_leaves_out_the_answer_check(self):
+        check = answers.answer_signature
+
+        def slow_check(*arguments, **options):
+            time.sleep(0.3)
+            return check(*arguments, **options)
+        settings = replay_sparql.Settings(
+            target=self.target, timeout=10, access_token=None, pad_scope=0, pad_graphs=None, scope_encoding="from",
+            answer_check=True, max_answer_bytes=1 << 20, keep_alive=False)
+        query = {"_id": "q", "event_start": None, "method": "POST",
+                 "sparql": "SELECT ?s WHERE { ?s <http://ex/checked> 1 }"}
+        with mock.patch.object(answers, "answer_signature", slow_check):
+            record, check_time, _ = replay_sparql.replay_one(1, query, settings)
+        self.assertEqual(record["rows"], 1)
+        self.assertLess(record["duration"], 0.25)
+        self.assertGreaterEqual(check_time, 0.3)
+
+    def test_the_wall_time_with_workers_keeps_the_time_of_the_answer_check(self):
+        # the workers check answers while other requests are in flight, so that time cannot be taken out
+        listing, _ = self.listing("wall", ["SELECT ?s WHERE { ?s <http://ex/wall> %d }" % number
+                                           for number in range(1, 7)])
+        replay_all = replay_sparql.replay_all
+
+        def with_a_long_check(*arguments, **options):
+            for record, check_time, rewrite_time in replay_all(*arguments, **options):
+                yield record, check_time + 1.0, rewrite_time
+
+        with mock.patch.object(replay_sparql, "replay_all", with_a_long_check):
+            output = self.run_tool("--queries-file", listing, "--concurrency", "2")
+        wall, _, _ = self.figures(output)
+        self.assertGreater(wall, 0.05)
+        self.assertIn("Answer check  : 6.0 s", output)
+
+
+class KeepingStore(http.server.BaseHTTPRequestHandler):
+    """A SPARQL endpoint that keeps connections open (HTTP/1.1) and notes which
+    connection brought which request. Words in the text make it misbehave:
+    close-after (answer, then close the connection without saying so), drop-once
+    (close the connection without an answer, the first time the text comes in),
+    refuse (always do that), reject (answer 400), wait (take 40 ms), stall (take
+    1 s), cut500 (answer 500 and close the connection half-way through the body)."""
+    protocol_version = "HTTP/1.1"
+    connections = 0
+    log = []  # (number of the connection, text)
+    dropped = set()
+    lock = threading.Lock()
+
+    def log_message(self, *args):
+        pass
+
+    def setup(self):
+        super().setup()
+        with self.lock:
+            type(self).connections += 1
+            self.number = type(self).connections
+
+    def do_POST(self):
+        fields = urllib.parse.parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode())
+        text = fields.get("query", fields.get("update"))[0]
+        with self.lock:
+            self.log.append((self.number, text))
+            drop = "refuse" in text or ("drop-once" in text and text not in self.dropped)
+            self.dropped.add(text)
+        if drop:
+            self.close_connection = True
+            return
+        if "wait" in text:
+            time.sleep(0.04)
+        if "stall" in text:
+            time.sleep(1.0)
+        if "cut500" in text:
+            self.send_response(500)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b"Internal error, and then the connection ends")  # not the 100 bytes announced
+            self.close_connection = True
+            return
+        status, body = (400, b"Parse error: no such thing") if "reject" in text else (200, select([{"x": lit(text)}]))
+        self.send_response(status)
+        self.send_header("Content-Type", JSON if status == 200 else "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        if "close-after" in text:
+            self.close_connection = True
+
+
+class KeptConnections(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.folder.cleanup)
+        cls.targets = {}
+        for name, handler in (("keeping", KeepingStore), ("closing", SlowStore)):
+            server = QuietServer(("127.0.0.1", 0), handler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            cls.addClassCleanup(server.server_close)
+            cls.addClassCleanup(server.shutdown)
+            cls.targets[name] = "http://127.0.0.1:%d/sparql" % server.server_address[1]
+
+    def replay(self, requests, *options, target="keeping"):
+        """Replays the list; returns (report, records by _id, header of the results file, what the store noted
+        after the request that checks the endpoint)."""
+        listing = os.path.join(self.folder.name, "%s.list.jsonl" % self.id())
+        results = os.path.join(self.folder.name, "%s.results.jsonl" % self.id())
+        with open(listing, "w", encoding="utf-8") as handle:
+            handle.write("".join(json.dumps(request) + "\n" for request in requests))
+        KeepingStore.log.clear()
+        KeepingStore.dropped.clear()
+        output = io.StringIO()
+        with mock.patch.object(sys, "argv", ["replay_sparql.py", "--queries-file", listing, "--target",
+                                             self.targets[target], "--results-file", results, *options]), \
+                contextlib.redirect_stdout(output):
+            replay_sparql.main()
+        records, meta = compare_results.load(results)
+        return output.getvalue(), records, meta, KeepingStore.log[1:]
+
+    @staticmethod
+    def read(number, word="p"):
+        return {"_id": "k%02d" % number, "sparql": "SELECT ?s WHERE { ?s <http://ex/%s> %d }" % (word, number)}
+
+    def test_reads_share_a_connection_and_updates_get_their_own(self):
+        requests = [self.read(1), self.read(2), self.read(3, "close-after"), self.read(4), self.read(5, "drop-once"),
+                    {"_id": "k06", "sparql": "INSERT DATA { <http://ex/s> <http://ex/p> 6 }"},
+                    self.read(7), self.read(8, "reject"), self.read(9), self.read(10, "refuse"), self.read(11)]
+        report, records, meta, log = self.replay(requests, "--keep-alive")
+        self.assertTrue(meta["keep_alive"])
+        first = log[0][0]  # the connection of the first read: the one after the check of the endpoint
+        connection_of = {}
+        for number, text in log:
+            connection_of.setdefault(re.search(r"/p> 6|\d+ }$", text).group().strip("/p> }"), []).append(number - first)
+        self.assertEqual(connection_of, {
+            "1": [0], "2": [0], "3": [0],  # one connection, until the store closes it after read 3
+            "4": [1],
+            "5": [1, 2],                   # not answered on the connection that was open: sent once more on a new one
+            "6": [3],                      # the update: a connection of its own
+            "7": [2], "8": [2], "9": [2],  # an answer with status 400 leaves the connection open
+            "10": [2, 4],                  # no answer on the new connection either: not sent a third time
+            "11": [5]})
+        self.assertEqual([key for key, record in records.items() if record.get("opened_connection")],
+                         ["k01", "k04", "k05", "k10", "k11"])
+        # Read 4 goes out twice only if the end of the connection after read 3 had not come in yet when it was sent.
+        twice = [key for key, record in records.items() if record.get("sent_twice")]
+        self.assertIn(twice, (["k05", "k10"], ["k04", "k05", "k10"]))
+        self.assertIn("Connections   : kept open; 5 opened for 10 reads; %d reads went out a second time, because "
+                      "a kept connection closed before their answer" % len(twice), report)
+        self.assertEqual([(record["status"], record["error_class"]) for record in records.values()],
+                         [(200, None)] * 7 + [(400, "rejected"), (200, None), (None, "connection"), (200, None)])
+        self.assertEqual(records["k08"]["error"], "Parse error: no such thing")
+        self.assertIn("closed connection without response", records["k10"]["error"])
+        self.assertEqual((records["k05"]["rows"], records["k09"]["rows"]), (1, 1))
+
+    def test_a_first_request_without_an_answer_is_not_sent_again(self):
+        _, records, _, log = self.replay([self.read(1, "drop-once"), self.read(2)], "--keep-alive")
+        self.assertEqual([text[-5:] for _, text in log], ["> 1 }", "> 2 }"])  # the connection was new: sent once
+        self.assertEqual([record["error_class"] for record in records.values()], ["connection", None])
+
+    def test_without_the_option_every_request_opens_a_connection(self):
+        report, records, meta, log = self.replay([self.read(number) for number in range(1, 6)])
+        self.assertFalse(meta["keep_alive"])
+        self.assertEqual(len({number for number, _ in log}), 5)
+        self.assertNotIn("Connections   :", report)
+        self.assertFalse(any("opened_connection" in record for record in records.values()))
+
+    def test_a_store_that_closes_every_connection_shows_in_the_report(self):
+        report, records, _, _ = self.replay([self.read(number) for number in range(1, 5)], "--keep-alive",
+                                            target="closing")
+        self.assertIn("Connections   : kept open; 4 opened for 4 reads\n", report)
+        self.assertEqual([record["rows"] for record in records.values()], [1] * 4)
+
+    def test_every_worker_keeps_its_own_connection(self):
+        requests = [self.read(number, "wait") for number in range(1, 13)]
+        report, records, meta, log = self.replay(requests, "--keep-alive", "--concurrency", "3")
+        self.assertEqual((meta["keep_alive"], meta["concurrency"]), (True, 3))
+        self.assertEqual(len(log), 12)
+        self.assertEqual(len({number for number, _ in log}), 3)
+        self.assertIn("Connections   : kept open; 3 opened for 12 reads\n", report)
+        self.assertEqual(sum(1 for record in records.values() if record.get("opened_connection")), 3)
+        self.assertEqual([record["rows"] for record in records.values()], [1] * 12)
+
+    def test_requests_of_an_unknown_kind_get_a_connection_of_their_own(self):
+        # a write that classify() does not recognise: it may never be sent twice
+        write = "DEFINE sql:log-enable 3 INSERT DATA { <http://ex/s> <http://ex/drop-once> 3 }"
+        self.assertEqual(replay_sparql.classify(write), "other")
+        requests = [self.read(1), self.read(2), {"_id": "k03", "sparql": write}, self.read(4)]
+        report, records, _, log = self.replay(requests, "--keep-alive")
+        arrivals = [number for number, text in log if text == write]
+        self.assertEqual(len(arrivals), 1)  # its connection ended without an answer, and it was not sent again
+        self.assertNotIn(arrivals[0], [number for number, text in log if text != write])
+        self.assertEqual((records["k03"]["kind"], records["k03"]["error_class"]), ("other", "connection"))
+        self.assertNotIn("sent_twice", records["k03"])
+        self.assertIn("Connections   : kept open; 1 opened for 3 reads\n", report)
+
+    def test_a_connection_the_store_closed_is_not_used_again(self):
+        kept = replay_sparql.KeptConnection(self.targets["keeping"], 5)
+        self.addCleanup(kept.close)
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Accept": JSON}
+
+        def form(text):
+            return urllib.parse.urlencode({"query": text}).encode()
+        self.assertEqual(kept.post(form("SELECT ?s WHERE { ?s <http://ex/close-after> 1 }"), headers)[0], 200)
+        deadline = time.monotonic() + 5  # the end of the connection reaches the client
+        while kept.idle() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(kept.idle())
+        self.assertEqual(kept.post(form("SELECT ?s WHERE { ?s <http://ex/p> 2 }"), headers)[0], 200)
+        self.assertEqual((kept.opened, kept.resent), (2, 0))  # nothing was sent on the closed connection
+        time.sleep(0.05)
+        self.assertTrue(kept.idle())  # a connection the store keeps open stays in use
+        self.assertEqual(kept.post(form("SELECT ?s WHERE { ?s <http://ex/p> 3 }"), headers)[0], 200)
+        self.assertEqual((kept.opened, kept.resent), (2, 0))
+
+    def test_after_a_timeout_the_next_read_gets_its_own_answer(self):
+        requests = [self.read(1), self.read(2, "stall"), self.read(3)]
+        _, records, _, _ = self.replay(requests, "--keep-alive", "--timeout", "0.3")
+        self.assertEqual((records["k02"]["status"], records["k02"]["error_class"]), (None, "timeout"))
+        self.assertTrue(records["k03"].get("opened_connection"))
+        expected = answers.answer_signature("select", 200, JSON, select([{"x": lit(requests[2]["sparql"])}]))
+        self.assertEqual({key: records["k03"].get(key) for key in expected}, expected)
+
+    def test_an_error_answer_that_is_cut_off_keeps_its_status(self):
+        requests = [self.read(1), self.read(2, "cut500"), self.read(3)]
+        for options in ((), ("--keep-alive",)):
+            _, records, _, _ = self.replay(requests, *options)
+            self.assertEqual((records["k02"]["status"], records["k02"]["error_class"]), (500, "server-error"),
+                             options)
+            self.assertEqual(records["k03"]["rows"], 1, options)
+
+    def test_a_refused_connection_is_not_counted_as_opened(self):
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            port = unused.getsockname()[1]
+        kept = replay_sparql.KeptConnection("http://127.0.0.1:%d/sparql" % port, 2)
+        with self.assertRaises(ConnectionRefusedError):
+            kept.post(b"query=ASK%7B%7D", {"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual((kept.opened, kept.resent, kept.connection), (0, 0, None))
+
+    def test_an_ipv6_address_keeps_its_default_port(self):
+        for target, kind, host, port in (
+                ("http://[::1]/sparql", http.client.HTTPConnection, "::1", 80),
+                ("https://[::1]/sparql", http.client.HTTPSConnection, "::1", 443),
+                ("http://[::1]:8890/sparql", http.client.HTTPConnection, "::1", 8890),
+                ("http://localhost/sparql", http.client.HTTPConnection, "localhost", 80)):
+            connection = replay_sparql.KeptConnection(target, 1).open()  # does not connect yet
+            self.assertIsInstance(connection, kind)
+            self.assertEqual((connection.host, connection.port), (host, port), target)
+
+    def test_comparison_names_how_the_reads_were_sent(self):
+        requests = [self.read(number) for number in range(1, 4)]
+        files = {}
+        for name, options in (("new", ()), ("kept", ("--keep-alive",))):
+            self.replay(requests, *options)
+            files[name] = os.path.join(self.folder.name, "%s.jsonl" % name)
+            os.replace(os.path.join(self.folder.name, "%s.results.jsonl" % self.id()), files[name])
+
+        def compared(first, second):
+            output = io.StringIO()
+            with mock.patch.object(sys, "argv", ["compare_results.py", files[first], files[second]]), \
+                    contextlib.redirect_stdout(output):
+                compare_results.main()
+            return output.getvalue()
+        report = compared("new", "kept")
+        self.assertIn("reads over connections kept open)", report.split("\n")[3])  # the candidate line
+        self.assertNotIn("kept open", report.split("\n")[2])
+        self.assertIn("Note      : one replay sent its reads over connections kept open, the other over a new "
+                      "connection per request.", report)
+        self.assertNotIn("Note      : one replay sent", compared("kept", "kept"))
+
+
+class HandOut(unittest.TestCase):
+    def test_reads_are_handed_out_at_most_one_round_ahead_and_other_requests_run_alone(self):
+        workers = 3
+        queries = [{"_id": "h%02d" % number, "sparql": "SELECT * WHERE { ?s ?p %d }" % number} for number in range(40)]
+        queries[17] = {"_id": "h17", "sparql": "INSERT DATA { <http://ex/s> <http://ex/p> 17 }"}
+        queries[29] = {"_id": "h29", "sparql": "FROBNICATE <http://ex/g>"}
+        lock = threading.Lock()
+        running, alone, handed_out, most = set(), {}, [], [0]
+
+        def replay(seq, query):  # stands in for _worker_replay
+            with lock:
+                running.add(seq)
+                if replay_sparql.classify(query["sparql"]) != "select":
+                    alone[query["_id"]] = len(running) == 1
+            time.sleep(0.003)
+            with lock:
+                running.discard(seq)
+            return {"seq": seq, "_id": query["_id"], "sparql": None}, 0.0, 0.0
+
+        with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+            submit = pool.submit
+
+            def counting_submit(function, *arguments):
+                with lock:
+                    most[0] = max(most[0], 1 + sum(1 for future in handed_out if not future.done()))
+                future = submit(function, *arguments)
+                handed_out.append(future)
+                return future
+            pool.submit = counting_submit
+            with mock.patch.object(replay_sparql, "_worker_replay", replay):
+                records = [record for record, _, _ in replay_sparql.replay_all(queries, None, pool, workers)]
+        self.assertLessEqual(most[0], 2 * workers)
+        self.assertGreater(most[0], workers)  # reads do wait for a worker in the pool
+        self.assertEqual([record["seq"] for record in records], list(range(1, 41)))
+        self.assertEqual([record["sparql"] for record in records], [query["sparql"] for query in queries])
+        self.assertEqual(alone, {"h17": True, "h29": True})
+
+
+class HeaderStore(http.server.BaseHTTPRequestHandler):
+    """A SPARQL endpoint that keeps connections open and notes the headers of
+    every request. It answers a query with its own text and an update with
+    nothing."""
+    protocol_version = "HTTP/1.1"
+    log = []  # (text, {lower-case name: value})
+    lock = threading.Lock()
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        fields = urllib.parse.parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode())
+        text = fields.get("query", fields.get("update"))[0]
+        self.answer(text, select([{"x": lit(text)}]) if "query" in fields else b"")
+
+    def do_GET(self):
+        # what a followed redirect would send
+        self.answer("GET " + self.path, select([{"x": lit("elsewhere")}]))
+
+    def answer(self, text, body):
+        with self.lock:
+            self.log.append((text, {name.lower(): value for name, value in self.headers.items()}))
+        self.send_response(200)
+        self.send_header("Content-Type", JSON)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class Redirector(http.server.BaseHTTPRequestHandler):
+    """An endpoint that answers with a redirect to ``location``: every request,
+    or every request but the replay's check of the endpoint."""
+    protocol_version = "HTTP/1.1"
+    code, location, check_ok = 302, None, False
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        fields = urllib.parse.parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode())
+        if self.check_ok and fields.get("query") == ["SELECT * WHERE {} LIMIT 1"]:
+            body = select([{}], variables=())
+            self.send_response(200)
+            self.send_header("Content-Type", JSON)
+        else:
+            body = b""
+            self.send_response(self.code)
+            self.send_header("Location", self.location)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class Headers(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.folder.cleanup)
+        targets = []
+        for handler in (HeaderStore, Redirector):
+            server = QuietServer(("127.0.0.1", 0), handler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            cls.addClassCleanup(server.server_close)
+            cls.addClassCleanup(server.shutdown)
+            targets.append("http://127.0.0.1:%d/sparql" % server.server_address[1])
+        cls.target, cls.redirector = targets
+        # another name for the same store: a redirect to another host
+        Redirector.location = cls.target.replace("127.0.0.1", "localhost").replace("/sparql", "/elsewhere")
+
+    def replay(self, *options, name="run", target=None, output=None):
+        """Replays two reads with an update between them; returns (report, the _meta of the results file, the
+        text of that file, what the store noted, the path of that file)."""
+        listing = os.path.join(self.folder.name, "%s.list.jsonl" % self.id())
+        results = os.path.join(self.folder.name, "%s.%s.results.jsonl" % (self.id(), name))
+        requests = [{"_id": "h1", "sparql": "SELECT ?s WHERE { ?s ?p 1 }"},
+                    {"_id": "h2", "sparql": "INSERT DATA { <http://ex/s> <http://ex/p> 2 }"},
+                    {"_id": "h3", "sparql": "SELECT ?s WHERE { ?s ?p 3 }"}]
+        with open(listing, "w", encoding="utf-8") as handle:
+            handle.write("".join(json.dumps(request) + "\n" for request in requests))
+        HeaderStore.log.clear()
+        output = io.StringIO() if output is None else output
+        with mock.patch.object(sys, "argv", ["replay_sparql.py", "--queries-file", listing,
+                                             "--target", target or self.target,
+                                             "--results-file", results, *options]), \
+                contextlib.redirect_stdout(output):
+            replay_sparql.main()
+        with open(results, encoding="utf-8") as handle:
+            text = handle.read()
+        return output.getvalue(), json.loads(text.splitlines()[0])["_meta"], text, list(HeaderStore.log), results
+
+    def refused(self, *options):
+        """Runs a replay that must stop before it sends anything; returns (the reason it gave, that reason with
+        everything it printed)."""
+        out, err = io.StringIO(), io.StringIO()
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stderr(err):
+            self.replay(*options, output=out)
+        self.assertEqual(HeaderStore.log, [])
+        reason = str(caught.exception.code)
+        return reason, reason + out.getvalue() + err.getvalue()
+
+    def compare(self, baseline, candidate):
+        output = io.StringIO()
+        with mock.patch.object(sys, "argv", ["compare_results.py", baseline, candidate]), \
+                contextlib.redirect_stdout(output):
+            compare_results.main()
+        return output.getvalue()
+
+    def test_every_request_carries_the_headers(self):
+        for mode in ([], ["--keep-alive"], ["--concurrency", "2"], ["--concurrency", "2", "--keep-alive"]):
+            with self.subTest(mode=mode):
+                report, meta, _, log, _ = self.replay("--header", "mu-auth-sudo: true",
+                                                      "--header", "  X-Extra  :  two words ", *mode)
+                self.assertEqual(len(log), 4)  # the check of the endpoint, then the three requests
+                for text, headers in log:
+                    self.assertEqual(headers.get("mu-auth-sudo"), "true", text)
+                    self.assertEqual(headers.get("x-extra"), "two words", text)
+                    self.assertEqual(headers.get("content-type"), "application/x-www-form-urlencoded", text)
+                self.assertEqual(meta["headers"], ["mu-auth-sudo: true", "X-Extra: two words"])
+                self.assertIn("Headers sent  : mu-auth-sudo: true; X-Extra: two words", report)
+        report, meta, _, log, _ = self.replay()
+        self.assertFalse(any("mu-auth-sudo" in headers for _, headers in log))
+        self.assertEqual(meta["headers"], [])
+        self.assertNotIn("Headers sent", report)
+
+    def test_a_value_in_latin_1_or_with_a_tab_is_sent_as_given(self):
+        _, meta, _, log, _ = self.replay("--header", "X-Name: café", "--header", "X-Tab: a\tb")
+        self.assertEqual(len(log), 4)
+        for _, headers in log:
+            self.assertEqual((headers.get("x-name"), headers.get("x-tab")), ("café", "a\tb"))
+        self.assertEqual(meta["headers"], ["X-Name: café", "X-Tab: a\tb"])
+
+    def test_a_header_that_cannot_be_sent_is_refused_before_any_request(self):
+        # every value holds s3cret: no refusal may show it
+        cases = [(["--header", "no colon s3cret"], "--header number 1: give it as 'NAME: VALUE'"),
+                 (["--header", ": s3cret"], "give it as 'NAME: VALUE'"),
+                 (["--header", "two words: s3cret"], "give it as 'NAME: VALUE'"),
+                 (["--header", ""], "give it as 'NAME: VALUE'"),
+                 (["--header", "   "], "give it as 'NAME: VALUE'"),
+                 (["--header", "X-A: 1", "--header", "s3cret"], "--header number 2: give it as 'NAME: VALUE'"),
+                 (["--header", "X-Evil: s3cret\r\nHost: b"], "--header X-Evil: a value cannot span lines"),
+                 (["--header", "X-Evil: s3cret\nb"], "cannot span lines"),
+                 (["--header", "X-Evil: s3cret\rb"], "cannot span lines"),
+                 (["--header", "X-Evil: s3cret\r\n folded"], "cannot span lines"),
+                 (["--header", "X-Evil: s3cret\x01b"], "--header X-Evil: a value cannot hold control characters"),
+                 (["--header", "X-Evil: s3cret\x0bb"], "cannot hold control characters"),
+                 (["--header", "X-Evil: s3cret\x7fb"], "cannot hold control characters"),
+                 (["--header", "X-Mark: s3cret ✓"], "Latin-1"),
+                 (["--header", "X-A: 1", "--header", "x-a: s3cret"], "--header x-a: given more than once"),
+                 (["--header", "Authorization: Basic s3cret", "--access-token", "t0ken"], "--access-token"),
+                 (["--header", "authorization: Basic s3cret", "--access-token", "t0ken"], "--access-token"),
+                 (["--access-token", "s3cret\rt0ken"], "--access-token: a value cannot span lines"),
+                 (["--access-token", "s3cret\x01t0ken"], "--access-token: a value cannot hold control characters"),
+                 (["--access-token", "s3cret✓"], "--access-token: HTTP sends a header value as Latin-1")]
+        for name in ("Content-Type", "content-length", "accept", "Host", "Connection", "Keep-Alive",
+                     "Transfer-Encoding", "TE", "upgrade", "Accept-Encoding", "content-encoding"):
+            cases.append((["--header", name + ": s3cret"], "--header %s: the replay controls that header itself" % name))
+        for options, reason in cases:
+            with self.subTest(options=options):
+                given, shown = self.refused(*options)
+                self.assertIn(reason, given)
+                self.assertNotIn("s3cret", shown)
+                self.assertNotIn("t0ken", shown)
+
+    def test_a_header_that_cannot_be_read_is_refused_without_showing_it(self):
+        for text in ("Authorization Bearer s3cret", "Authorization=Bearer s3cret", "Cookie id=s3cret", "s3cret",
+                     "X Api Key: s3cret"):
+            with self.subTest(text=text):
+                given, shown = self.refused("--header", text)
+                self.assertIn("give it as 'NAME: VALUE'", given)
+                self.assertNotIn("s3cret", shown)
+
+    def test_words_left_over_on_the_command_line_are_not_shown_next_to_a_header_or_a_token(self):
+        # the quotes forgotten: the shell hands over three words
+        given, shown = self.refused("--header", "Authorization:", "Bearer", "s3cret")
+        self.assertEqual(given, "2")
+        self.assertIn("2 unrecognized arguments, not shown", shown)
+        self.assertIn("--header 'NAME: VALUE'", shown)
+        self.assertNotIn("s3cret", shown)
+        self.assertNotIn("Bearer", shown)
+        given, shown = self.refused("--access-token", "t0ken", "s3cret")
+        self.assertIn("1 unrecognized argument, not shown", shown)
+        self.assertNotIn("s3cret", shown)
+        self.assertNotIn("t0ken", shown)
+        # without a header or a token there is nothing to hide, and the words help
+        given, shown = self.refused("--concurency", "8")
+        self.assertIn("unrecognized arguments: --concurency 8", shown)
+
+    def test_a_credential_is_sent_but_not_recorded(self):
+        sent = {"Authorization": "Basic c2VjcmV0", "Cookie": "id=s3cret-cookie", "Proxy-Authorization": "Basic cHJveHk=",
+                "X-Api-Key": "s3cret-key", "X-Auth-Token": "s3cret-token", "mu-session-id": "http://sessions/s3cret-id",
+                "X-Hub-Signature": "s3cret-signature", "X-Password": "s3cret-password"}
+        scoping = {"mu-auth-sudo": "true", "mu-auth-allowed-groups": '[{"name":"public","variables":[]}]',
+                   "X-Trace": "kept"}
+        options = [part for name, value in {**sent, **scoping}.items() for part in ("--header", f"{name}: {value}")]
+        report, meta, text, log, _ = self.replay(*options)
+        self.assertEqual(len(log), 4)
+        for _, headers in log:
+            for name, value in {**sent, **scoping}.items():
+                self.assertEqual(headers.get(name.lower()), value)
+        self.assertEqual(meta["headers"], [f"{name}: (not recorded)" for name in sent]
+                         + [f"{name}: {value}" for name, value in scoping.items()])
+        for value in sent.values():
+            self.assertNotIn(value, text + report)
+        self.assertNotIn("s3cret", text + report)
+
+    def test_the_access_token_is_recorded_without_its_value(self):
+        report, meta, text, log, _ = self.replay("--access-token", "s3cret", "--header", "mu-auth-sudo: true")
+        self.assertTrue(all(headers.get("authorization") == "Bearer s3cret" for _, headers in log))
+        self.assertEqual(meta["headers"], ["Authorization: (not recorded)", "mu-auth-sudo: true"])
+        self.assertIn("Headers sent  : Authorization: (not recorded); mu-auth-sudo: true", report)
+        self.assertNotIn("s3cret", text + report)
+        report, meta, _, _, _ = self.replay("--access-token", "s3cret")
+        self.assertEqual(meta["headers"], ["Authorization: (not recorded)"])
+        self.assertIn("Headers sent  : Authorization: (not recorded)", report)
+
+    def test_white_space_around_the_access_token_is_not_sent(self):
+        # "$(cat file)" on a file with Windows line ends leaves a carriage return
+        for mode in ([], ["--keep-alive"]):
+            with self.subTest(mode=mode):
+                _, _, _, log, _ = self.replay("--access-token", " s3cret\r", *mode)
+                self.assertEqual(len(log), 4)
+                self.assertTrue(all(headers.get("authorization") == "Bearer s3cret" for _, headers in log))
+
+    def test_a_redirect_is_not_followed(self):
+        # urllib would send a GET with every header to the other host, and the replay would record its answer
+        for code in (301, 302, 303, 307, 308):
+            for mode in ([], ["--keep-alive"]):
+                with self.subTest(code=code, mode=mode):
+                    Redirector.code, Redirector.check_ok = code, False
+                    with self.assertRaises(SystemExit) as caught:
+                        self.replay("--access-token", "s3cret", "--header", "Cookie: id=s3cret", *mode,
+                                    target=self.redirector)
+                    self.assertIn("Cannot reach SPARQL endpoint " + self.redirector, str(caught.exception.code))
+                    self.assertIn("a redirect to %s, not followed" % Redirector.location, str(caught.exception.code))
+                    self.assertEqual(HeaderStore.log, [])
+                    Redirector.check_ok = True
+                    _, _, text, log, _ = self.replay("--access-token", "s3cret", "--header", "Cookie: id=s3cret",
+                                                     *mode, target=self.redirector)
+                    records = [json.loads(line) for line in text.splitlines()[1:]]
+                    self.assertEqual([(r["status"], r["error_class"]) for r in records], [(code, "redirect")] * 3)
+                    for record in records:
+                        self.assertIn("a redirect to %s, not followed" % Redirector.location, record["error"])
+                    self.assertEqual(log, [])
+
+    def test_compare_results_notes_different_headers(self):
+        sudo = self.replay("--header", "mu-auth-sudo: true", "--header", "X-Trace: a", name="sudo")[4]
+        # the same headers in another order, a name in another case: the same requests
+        reordered = self.replay("--header", "x-trace: a", "--header", "Mu-Auth-Sudo: true", name="reordered")[4]
+        other_value = self.replay("--header", "mu-auth-sudo: false", "--header", "X-Trace: a", name="other")[4]
+        other_case = self.replay("--header", "mu-auth-sudo: true", "--header", "X-Trace: A", name="case")[4]
+        plain = self.replay(name="plain")[4]
+        token = self.replay("--access-token", "s3cret", name="token")[4]
+        bearer = self.replay("--header", "Authorization: Bearer s3cret", name="bearer")[4]
+        long = self.replay("--header", "X-Long: " + "v" * 200, name="long")[4]
+        note = "Note      : the two replays sent different headers "
+        for files, expected in (((sudo, plain), "(baseline: mu-auth-sudo: true; X-Trace: a; candidate: none)"),
+                                ((plain, token), "(baseline: none; candidate: Authorization: (not recorded))"),
+                                ((sudo, other_value), "(baseline: mu-auth-sudo: true; X-Trace: a; "
+                                                      "candidate: mu-auth-sudo: false; X-Trace: a)"),
+                                ((sudo, other_case), "(baseline: mu-auth-sudo: true; X-Trace: a; "
+                                                     "candidate: mu-auth-sudo: true; X-Trace: A)"),
+                                ((plain, long), "(baseline: none; candidate: X-Long: " + "v" * 111 + "…)"),
+                                ((sudo, sudo), None), ((sudo, reordered), None), ((token, bearer), None)):
+            with self.subTest(files=[os.path.basename(path) for path in files]):
+                report = self.compare(*files)
+                if expected:
+                    self.assertIn(note + expected, report)
+                else:
+                    self.assertNotIn("sent different headers", report)
+                    self.assertNotIn("replay sent headers", report)
+        self.assertNotIn("v" * 112, self.compare(plain, long))
+
+    def test_compare_results_reads_a_file_that_does_not_record_its_headers(self):
+        # as written before the headers were recorded: what that replay sent is not known
+        plain = self.replay(name="plain")[4]
+        token = self.replay("--access-token", "s3cret", name="token")[4]
+        old = os.path.join(self.folder.name, "%s.old.results.jsonl" % self.id())
+        with open(token, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        meta = json.loads(lines[0])
+        del meta["_meta"]["headers"]
+        with open(old, "w", encoding="utf-8") as handle:
+            handle.write("\n".join([json.dumps(meta)] + lines[1:]) + "\n")
+        report = self.compare(old, token)
+        self.assertIn("Note      : the candidate replay sent headers (Authorization: (not recorded)); the other file "
+                      "does not record what its replay sent.", report)
+        self.assertNotIn("different headers", report)
+        self.assertIn("Note      : the baseline replay sent headers (Authorization: (not recorded)); the other file",
+                      self.compare(token, old))
+        for files in ((old, plain), (plain, old), (old, old)):
+            report = self.compare(*files)
+            self.assertNotIn("sent different headers", report)
+            self.assertNotIn("replay sent headers", report)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,7 @@ import collections
 import json
 import os
 import sys
+from datetime import datetime
 
 import answers
 
@@ -146,6 +147,23 @@ def timing(pairs):
             "candidate": summary([cand for _, cand in pairs])}
 
 
+def in_flight(records):
+    """How many requests a replay had in flight on average: the time spent in
+    requests divided by the time from the first request to the end of the
+    last; None when the records do not say when they were sent."""
+    spans = []
+    for record in records:
+        try:
+            start = datetime.fromisoformat(record["replayed_at"].replace("Z", "+00:00")).timestamp()
+            spans.append((start, start + record["duration_ms"] / 1000))
+        except (KeyError, TypeError, AttributeError, ValueError):
+            return None
+    if not spans:
+        return None
+    wall = max(end for _, end in spans) - min(start for start, _ in spans)
+    return sum(end - start for start, end in spans) / wall if wall > 0 else None
+
+
 def describe(record):
     if failed(record):
         detail = record.get("error") or record.get("body_error") or ""
@@ -199,6 +217,15 @@ def compare(baseline, candidate, baseline_meta=None, candidate_meta=None):
     # A candidate-only update after the last matched request cannot affect anything
     # compared here; extra_update_before is then None and nothing is flagged.
     extra_update, extra_update_before = first_candidate_only_update(baseline, candidate)
+    # A request of an unknown kind may be a write, so every replay sends it
+    # alone and over a new connection, whatever --concurrency and --keep-alive
+    # say. When the two replays differ in one of those, such a request was
+    # still sent the same way on both sides, and timing it with the reads would
+    # water down what the difference does to them.
+    at_a_time = [(meta or {}).get("concurrency") or 1 for meta in (baseline_meta, candidate_meta)]
+    kept_open = [bool((meta or {}).get("keep_alive")) for meta in (baseline_meta, candidate_meta)]
+    untimed_kinds = ("other",) if at_a_time[0] != at_a_time[1] or kept_open[0] != kept_open[1] else ()
+    result["untimed_alone"] = 0
     timed, timed_other_scope = [], []
     sequence = []
     for key, base in baseline.items():
@@ -223,15 +250,21 @@ def compare(baseline, candidate, baseline_meta=None, candidate_meta=None):
             result["state_divergence"] = {"cause": outcome, "seq": base.get("seq"), "_id": key}
         if not update and outcome == DIFFERENT and result["state_divergence"]:
             result["different_after_divergence"] += 1
-        if not update and outcome in COMPARABLE:
+        untimed = not update and base.get("kind") in untimed_kinds
+        if untimed:
+            result["untimed_alone"] += 1
+        elif not update and outcome in COMPARABLE:
             if base.get("duration_ms") is not None and cand.get("duration_ms") is not None:
                 timed.append((base["duration_ms"], cand["duration_ms"]))
                 if sent_scope(base, baseline_meta) != sent_scope(cand, candidate_meta):
                     timed_other_scope.append(timed[-1])
-        sequence.append((update, outcome, base.get("duration_ms"), cand.get("duration_ms")))
+        sequence.append((update, outcome, None if untimed else base.get("duration_ms"),
+                         None if untimed else cand.get("duration_ms")))
         if outcome not in (IDENTICAL, UPDATE_OK):
             result["examples"][outcome].append((base, cand))
     result["sequence"] = sequence
+    result["baseline_in_flight"] = in_flight(baseline.values())
+    result["candidate_in_flight"] = in_flight(candidate.values())
     result["timing"] = timing(timed)
     if len(timed_other_scope) < len(timed):
         # the other reads were sent with the same scope in both runs; these show
@@ -271,12 +304,29 @@ def print_counts(title, counts, order):
             print(f"  {name:<40} {counts[name]:>8}  {100.0 * counts[name] / total:5.1f}%")
 
 
+def summarize_headers(headers, width=120):
+    """The headers of a results file on one line, each cut to ``width`` characters."""
+    if not headers:
+        return "none"
+    return "; ".join(h if len(h) <= width else h[:width - 1] + "…" for h in headers)
+
+
+def same_headers(first, second):
+    """Whether two recorded header lists ('Name: value') hold the same headers:
+    names in any case, in any order (a replay sends each name once)."""
+    def key(headers):
+        return sorted((name.strip().lower(), value.strip())
+                      for name, _, value in (h.partition(":") for h in headers))
+    return key(first) == key(second)
+
+
 def print_report(args, result):
     print("Answer comparison")
     print("=================")
-    lists = []
+    lists, at_a_time, kept_open, sent_headers = [], [], [], []
     for side in ("baseline", "candidate"):
         meta = result.get(f"{side}_meta") or {}
+        sent_headers.append(meta.get("headers"))  # None: written before the headers were recorded
         lists.append(meta.get("request_list"))
         encoding = meta.get("scope_encoding")
         encoding = f"scope written as {encoding}" if encoding not in (None, "from") else None
@@ -284,11 +334,40 @@ def print_report(args, result):
         if padding:
             padding = f"scope padded with {padding} graphs" + (
                 f" from {meta['pad_graphs']}" if meta.get("pad_graphs") else "")
-        details = ", ".join(str(part) for part in (meta.get("label"), meta.get("target"), encoding, padding) if part)
+        at_a_time.append(meta.get("concurrency") or 1)  # files written before the option existed: sequential
+        load = None
+        if at_a_time[-1] > 1:
+            load = f"up to {at_a_time[-1]} requests at a time"
+            if result.get(f"{side}_in_flight") is not None:
+                load += f", {result[f'{side}_in_flight']:.1f} in flight on average"
+        kept_open.append(bool(meta.get("keep_alive")))
+        connections = "reads over connections kept open" if kept_open[-1] else None
+        details = ", ".join(str(part) for part in (meta.get("label"), meta.get("target"), encoding, padding, load,
+                                                   connections) if part)
         print(f"{side.capitalize():<10}: {getattr(args, side)} ({result[f'{side}_requests']} requests"
               + (f"; {details}" if details else "") + ")")
     if all(lists) and lists[0] != lists[1]:
         print("Warning   : the two files were not replayed from the same request list")
+    if at_a_time[0] != at_a_time[1]:
+        print(f"Note      : the two replays ran with a different number of requests at a time "
+              f"({at_a_time[0]} and {at_a_time[1]}). The timing tables show what that does to each read.")
+    if result.get("untimed_alone"):
+        one = result["untimed_alone"] == 1
+        print(f"Note      : {result['untimed_alone']} request{'' if one else 's'} of an unknown kind "
+              f"{'is' if one else 'are'} left out of the timing tables: a replay sends such a request alone and "
+              f"over a new connection, so the settings that differ here do not apply to it.")
+    if kept_open[0] != kept_open[1]:
+        print("Note      : one replay sent its reads over connections kept open, the other over a new connection "
+              "per request. The timing tables show what that does to each read.")
+    if None in sent_headers:
+        # a file written before the headers were recorded: what that replay sent is not known
+        for side, headers in zip(("baseline", "candidate"), sent_headers):
+            if headers:
+                print(f"Note      : the {side} replay sent headers ({summarize_headers(headers)}); the other file "
+                      f"does not record what its replay sent.")
+    elif not same_headers(*sent_headers):
+        shown = [summarize_headers(headers) for headers in sent_headers]
+        print(f"Note      : the two replays sent different headers (baseline: {shown[0]}; candidate: {shown[1]}).")
     unchecked = [side for side in ("baseline", "candidate")
                  if (result.get(f"{side}_meta") or {}).get("answer_check") is False]
     if unchecked:

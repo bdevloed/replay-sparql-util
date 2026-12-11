@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Replay SPARQL queries logged in an Elasticsearch http-log index against a
-SPARQL endpoint, sequentially and in original order, with timing statistics.
+SPARQL endpoint, in original order and one at a time unless ``--concurrency``
+says otherwise, with timing statistics.
 
 The script fetches all logged HTTP requests that:
   * come from the configured docker compose service
@@ -15,7 +16,8 @@ searches every index with prefix ``http-log-`` (the capture writes one per
 day, and the window selects the requests); without ``--from`` only the most
 recent of those indices is read.
 
-Queries are replayed one by one, ordered by ``event.start``, against the
+Queries are replayed one by one (see ``--concurrency`` below for more at a
+time), ordered by ``event.start``, against the
 configured SPARQL endpoint (default ``http://virtuoso:8890/sparql``).
 Requests that start with a SPARQL query form (SELECT/ASK/CONSTRUCT/DESCRIBE)
 are sent as ``query=`` POSTs, updates (INSERT/DELETE/... and WITH-lead
@@ -41,16 +43,43 @@ With ``--scope-encoding`` the graph scope of reads that carry a FROM list is
 written in another way before they are sent (see scope.py), to measure how a
 store handles the alternatives. With ``--pad-scope`` graphs that hold nothing
 are added to those FROM lists, to measure what a longer scope costs by itself.
+
+With ``--concurrency N`` up to N requests are in flight at a time, each sent
+by its own worker process. Requests are still handed out in list order, and a
+request that is not a read runs alone: it waits until every request before it
+has been answered, and no other request starts until it is done. Every read
+therefore sees the data it sees in a sequential replay, and the answers of the
+two replays stay comparable. A new request starts when one has been answered,
+so the replay shows how many requests the store answers per second and how
+long each takes while others are in flight; it does not show how long a user
+would have waited at a given rate of incoming requests.
+
+With ``--keep-alive`` the reads of a process go over one connection that stays
+open, as a proxy with a connection pool sends them, instead of over a new
+connection per request. Updates, and requests of an unknown kind, still get a
+new connection each.
 """
 
 import argparse
 import collections
+import concurrent.futures
+import concurrent.futures.process
 import hashlib
 import heapq
 import http.client
+import io
 import json
+import multiprocessing
+import multiprocessing.connection
+import os
+import queue
 import re
+import select
+import signal
+import socket
+import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -183,9 +212,183 @@ def fetch_queries(es_url, index, service, cutoff_iso, page_size, from_iso=None):
     return records
 
 
-def replay_query(target, sparql, kind, timeout, access_token=None, form=None):
+class KeptConnection:
+    """A connection to the store that stays open between the reads of one
+    process, the way a proxy with a connection pool keeps its connections.
+
+    The server may close the connection while it is idle. That shows before a
+    request is sent, or when a request on a connection that was used before
+    ends before the headers of an answer are in; the request is then sent once
+    more on a new connection. A request that fails in any other way is not sent
+    again. Use it for reads only: a write must never be sent twice.
+
+    It connects straight to the store; the proxy settings of the environment
+    (http_proxy and the like) are not used."""
+
+    def __init__(self, target, timeout):
+        parts = urllib.parse.urlsplit(target)
+        self.key = (target, timeout)
+        host = parts.hostname or ""
+        if ":" in host:
+            # an IPv6 address: in brackets, or http.client takes what follows
+            # its last colon for the port
+            host = f"[{host}]"
+        if parts.scheme == "https":
+            # one TLS context for every connection, made here, before the clock
+            # of a request runs, and set up as http.client sets up its own
+            context = ssl.create_default_context()
+            context.set_alpn_protocols(["http/1.1"])
+            if context.post_handshake_auth is not None:
+                context.post_handshake_auth = True
+            self.open = lambda: http.client.HTTPSConnection(host, parts.port, timeout=timeout,
+                                                            context=context)
+        else:
+            self.open = lambda: http.client.HTTPConnection(host, parts.port, timeout=timeout)
+        self.path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        self.connection = None
+        self.opened = 0  # connections opened so far
+        self.resent = 0  # requests sent a second time, on a new connection
+        self.location = None  # the Location header of the last answer, if it had one
+
+    def close(self):
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+
+    def idle(self):
+        """True when the connection is open and the server has sent nothing
+        since the last answer: no end of the connection, no message that
+        nobody asked for."""
+        if self.connection is None or self.connection.sock is None:
+            return False
+        readable, _, _ = select.select([self.connection.sock], [], [], 0)
+        return not readable
+
+    def post(self, data, headers):
+        """Send a form POST and read the whole answer; returns (status,
+        content type, body)."""
+        while True:
+            reused = self.idle()
+            try:
+                if not reused:
+                    self.close()
+                    connection = self.open()
+                    connection.connect()
+                    self.connection = connection
+                    self.opened += 1
+                self.connection.request("POST", self.path, body=data, headers=headers)
+                response = self.connection.getresponse()
+            except ConnectionError:
+                # the connection ended before the headers of an answer were in
+                self.close()
+                if reused:
+                    self.resent += 1
+                    continue  # the server closed it while it was idle
+                raise
+            except BaseException:
+                self.close()
+                raise
+            try:
+                body = response.read()
+            except Exception:
+                self.close()
+                if 200 <= response.status < 300:
+                    raise
+                # an error answer whose body did not come in whole keeps its
+                # status, as on a new connection
+                body = b""
+            except BaseException:
+                self.close()
+                raise
+            if response.will_close:
+                self.close()
+            self.location = response.headers.get("Location")
+            return response.status, response.headers.get("Content-Type"), body
+
+
+# Headers a --header may not give: the ones the replay sets itself, and the
+# ones that decide how a request is framed or an answer encoded, which the
+# replay leaves to http.client and urllib. Given anyway, they are either not
+# sent as recorded (urllib replaces Connection) or break the request or the
+# answer (an unframed body, a gzipped answer the replay cannot read).
+OWN_HEADERS = {"content-type", "content-length", "accept", "host",
+               "connection", "keep-alive", "transfer-encoding", "te", "upgrade",
+               "accept-encoding", "content-encoding"}
+# A header whose name holds one of these words carries a credential: the
+# results file and the report name it without its value. The mu-auth-* headers
+# of sparql-parser and mu-authorization (mu-auth-sudo, mu-auth-allowed-groups)
+# say how a request was scoped and are recorded in full.
+SECRET_WORDS = ("auth", "cookie", "token", "secret", "password", "passwd", "session", "credential", "key",
+                "signature")
+HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
+# In a header value: every control character but the tab. http.client only
+# refuses a line end, and a store may close the connection on another one.
+CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+
+
+def is_secret(name):
+    """Whether the value of the header ``name`` stays out of the results file and the report."""
+    name = name.lower()
+    return not name.startswith("mu-auth-") and any(word in name for word in SECRET_WORDS)
+
+
+def check_header_value(option, value):
+    """Raises ValueError, naming ``option`` and never the value, when the value cannot be sent as a header."""
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{option}: a value cannot span lines")
+    if CONTROL.search(value):
+        raise ValueError(f"{option}: a value cannot hold control characters")
+    try:
+        value.encode("latin-1")  # what http.client sends header values as
+    except UnicodeEncodeError:
+        raise ValueError(f"{option}: HTTP sends a header value as Latin-1 text, "
+                         f"and this value has other characters") from None
+
+
+def parse_headers(values, access_token=None):
+    """The --header values ('NAME: VALUE') as (name, value) pairs, in the order
+    given. Raises ValueError, saying why, for one that cannot be sent, and for
+    an --access-token that cannot be: its text is never part of the message."""
+    if access_token:
+        check_header_value("--access-token", access_token)
+    pairs, seen = [], set()
+    for number, text in enumerate(values, 1):
+        name, colon, value = text.partition(":")
+        name, value = name.strip(), value.strip()
+        if not colon or not HEADER_NAME.match(name):
+            # named by its place only: the text may be or hold a credential
+            raise ValueError(f"--header number {number}: give it as 'NAME: VALUE'")
+        check_header_value(f"--header {name}", value)
+        if name.lower() in OWN_HEADERS:
+            raise ValueError(f"--header {name}: the replay controls that header itself")
+        if name.lower() == "authorization" and access_token:
+            raise ValueError("--header Authorization: --access-token sets that header already; give one of the two")
+        if name.lower() in seen:
+            raise ValueError(f"--header {name}: given more than once")
+        seen.add(name.lower())
+        pairs.append((name, value))
+    return tuple(pairs)
+
+
+def recorded_headers(pairs, access_token=None):
+    """The headers as the results file and the report show them: the
+    Authorization header of --access-token first, if any, then the --header
+    pairs, a credential without its value."""
+    if access_token:
+        pairs = (("Authorization", f"Bearer {access_token}"),) + tuple(pairs)
+    return [f"{name}: {'(not recorded)' if is_secret(name) else value}" for name, value in pairs]
+
+
+def replay_query(target, sparql, kind, timeout, access_token=None, form=None, connection=None,
+                 extra_headers=()):
     """Send one request. Returns (duration, status, error, content_type, body);
-    the body is only kept for successful responses and is read inside the timing."""
+    the body is only kept for successful responses and is read inside the timing.
+
+    A read goes over ``connection`` (a KeptConnection) when one is given, and
+    otherwise over a new connection. An update, and a request of an unknown
+    kind that may be one, always gets a new connection: a KeptConnection may
+    send a request twice, and a write must not be applied twice.
+    ``extra_headers`` are (name, value) pairs from parse_headers, sent as well."""
     if kind == "update":
         params = {"update": sparql}
         accept = "*/*"
@@ -193,25 +396,37 @@ def replay_query(target, sparql, kind, timeout, access_token=None, form=None):
         params = {"query": sparql}
         accept = (GRAPH_ACCEPT if form in ("construct", "describe")
                   else "application/sparql-results+json")
-    req = urllib.request.Request(
-        target, data=urllib.parse.urlencode(params).encode(), method="POST")
-    req.add_header("Content-Type", "application/x-www-form-urlencoded")
-    req.add_header("Accept", accept)
+    data = urllib.parse.urlencode(params).encode()
+    headers = {"Content-Type": "application/x-www-form-urlencoded", "Accept": accept}
     if access_token:
-        req.add_header("Authorization", f"Bearer {access_token}")
+        headers["Authorization"] = f"Bearer {access_token}"
+    headers.update(extra_headers)
+    req = urllib.request.Request(target, data=data, method="POST", headers=headers)
     content_type, body = None, b""
     start = time.perf_counter()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read()
-            status, error = resp.status, None
-            content_type = resp.headers.get("Content-Type")
+        if connection is not None and kind == "select":
+            status, content_type, body = connection.post(data, headers)
+            error = None
+            if not 200 <= status < 300:
+                error, body = summarize(body.decode("utf-8", "replace"), 2000), b""
+                if 300 <= status < 400:
+                    error = not_followed(connection.location)
+        else:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read()
+                status, error = resp.status, None
+                content_type = resp.headers.get("Content-Type")
     except urllib.error.HTTPError as exc:
         try:
             detail = exc.read().decode("utf-8", "replace")
         except Exception:
             detail = ""
+        finally:
+            exc.close()
         status, error = exc.code, summarize(detail, 2000)
+        if 300 <= exc.code < 400:
+            error = not_followed(exc.headers.get("Location"))
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         status, error = None, str(exc)
     except http.client.HTTPException as exc:
@@ -220,6 +435,342 @@ def replay_query(target, sparql, kind, timeout, access_token=None, form=None):
         status, error, body = None, f"incomplete response: {exc!r}"[:300], b""
     duration = time.perf_counter() - start
     return duration, status, error, content_type, body
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Leaves a redirect unfollowed, so that it counts as a failed request.
+    urllib would send the request again as a GET without its body to the
+    address the answer names, with every header, the credentials included,
+    and the replay would record that answer as the one to the request."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def not_followed(location):
+    """The error text of a request that was answered with a redirect."""
+    if not location:
+        return "a redirect without a Location, not followed"
+    return f"a redirect to {summarize(location, 300)}, not followed: give the final address as the target"
+
+
+def warm_up(target):
+    """Do once per process, before the clock of a request runs, what its first
+    request would otherwise pay for: urllib's opener (it loads the CA
+    certificates for HTTPS, also for an http target), the codec and the
+    lookup of the host name, and the parser of response headers."""
+    urllib.request.install_opener(urllib.request.build_opener(NoRedirect))
+    parts = urllib.parse.urlsplit(target)
+    try:
+        socket.getaddrinfo(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80),
+                           type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError, ValueError):
+        pass  # the request itself reports what is wrong with the target
+    http.client.parse_headers(io.BytesIO(b"Content-Type: text/plain\r\n\r\n"))
+
+
+# What replaying one request needs to know, the same for every request of a run.
+Settings = collections.namedtuple(
+    "Settings", "target timeout access_token pad_scope pad_graphs "
+                "scope_encoding answer_check max_answer_bytes keep_alive headers",
+    defaults=((),))
+
+_kept_connection = None  # of this process, with --keep-alive
+
+
+def kept_connection(settings):
+    """The connection this process keeps open to the store; None without --keep-alive."""
+    global _kept_connection
+    if not settings.keep_alive:
+        return None
+    if _kept_connection is None or _kept_connection.key != (settings.target, settings.timeout):
+        if _kept_connection is not None:
+            _kept_connection.close()
+        _kept_connection = KeptConnection(settings.target, settings.timeout)
+    return _kept_connection
+
+
+def close_kept_connection():
+    global _kept_connection
+    if _kept_connection is not None:
+        _kept_connection.close()
+        _kept_connection = None
+
+
+def replay_one(seq, query, settings):
+    """Replay request number ``seq`` of the list.
+
+    Returns (record, seconds spent on the answer signature, seconds spent on
+    padding and rewriting the scope). Neither is part of the request's
+    duration: the scope is written before the clock starts and the answer is
+    parsed after it has stopped."""
+    kind = classify(query["sparql"])
+    form = first_keyword(query["sparql"]) if kind == "select" else None
+    sent, scope_note, padded, pad_note = query["sparql"], None, False, None
+    rewrite_start = time.perf_counter()
+    if kind == "select" and settings.pad_scope > 0:
+        longer, pad_note = scope.pad_scope(sent, settings.pad_scope,
+                                           settings.pad_graphs)
+        if longer is not None:
+            sent, padded = longer, True
+    if kind == "select" and settings.scope_encoding != "from":
+        rewritten, scope_note = scope.rewrite_scope(sent,
+                                                    settings.scope_encoding)
+        sent = rewritten or sent
+    rewrite_time = time.perf_counter() - rewrite_start
+    connection = kept_connection(settings)
+    opened, resent = (connection.opened, connection.resent) if connection else (0, 0)
+    replayed_at = iso_millis(datetime.now(timezone.utc))
+    duration, status, error, content_type, body = replay_query(
+        settings.target, sent, kind, settings.timeout,
+        access_token=settings.access_token, form=form, connection=connection,
+        extra_headers=settings.headers)
+    answer, check_time = {}, 0.0
+    if kind != "update" and settings.answer_check:
+        check_start = time.perf_counter()
+        answer = answers.answer_signature(form, status, content_type, body,
+                                          max_bytes=settings.max_answer_bytes)
+        check_time = time.perf_counter() - check_start
+    body = None  # do not hold a large answer until the next request
+    record = {
+        "seq": seq,
+        "replayed_at": replayed_at,
+        "_id": query["_id"],
+        "event_start": query["event_start"],
+        "original_method": query["method"],
+        "kind": kind,
+        "form": form,
+        "duration": duration,
+        "status": status,
+        "error": error,
+        "error_class": answers.error_class(status, error,
+                                           answer.get("body_error")),
+        "sparql": query["sparql"],
+    }
+    record.update(answer)
+    if scope_note:
+        record["scope"] = scope_note  # "sparql" stays the captured text
+    if padded:
+        record["padded"] = True
+    elif pad_note not in (None, "no FROM list"):
+        record["pad_note"] = pad_note  # has a FROM list and was sent as it is
+    if connection and connection.opened > opened:
+        # with --keep-alive: this request had to open a connection, so its
+        # duration includes that
+        record["opened_connection"] = True
+    if connection and connection.resent > resent:
+        # the kept connection ended before an answer came in, and the read went
+        # out once more on a new one; its duration covers both attempts
+        record["sent_twice"] = True
+    return record, check_time, rewrite_time
+
+
+_worker_settings = None  # set once in every worker process
+
+
+def _worker_start(settings):
+    global _worker_settings
+    _worker_settings = settings
+    # Ctrl-C reaches every process of the group; the parent stops the workers
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    threading.Thread(target=_leave_with_parent, daemon=True).start()
+    warm_up(settings.target)
+
+
+def _leave_with_parent():
+    """End this worker when the parent process is gone. A parent that is
+    killed cannot stop its workers, and they would wait for a next request
+    forever."""
+    parent = multiprocessing.parent_process()
+    if parent is not None:
+        multiprocessing.connection.wait([parent.sentinel])
+        os._exit(1)
+
+
+def _worker_ready(seconds):
+    time.sleep(seconds)  # long enough for every other worker to start as well
+
+
+def _worker_replay(seq, query):
+    record, check_time, rewrite_time = replay_one(seq, query, _worker_settings)
+    record["sparql"] = None  # the parent has the text; do not send it back
+    return record, check_time, rewrite_time
+
+
+def start_workers(settings, count):
+    """A pool of ``count`` processes that each replay one request at a time.
+
+    Processes and not threads: only one thread of a Python process runs at a
+    time, so a thread that builds a request or parses an answer holds up the
+    clock of the others. A store that answers within a millisecond would then
+    be measured slower than it is."""
+    pool = concurrent.futures.ProcessPoolExecutor(
+        count, mp_context=multiprocessing.get_context("spawn"),
+        initializer=_worker_start, initargs=(settings,))
+    # start every worker before the clock of the replay runs
+    list(pool.map(_worker_ready, [0.3] * count))
+    return pool
+
+
+class Stop:
+    """What SIGINT and SIGTERM do while the requests are replayed: the replay
+    stops and keeps what was answered.
+
+    An exception that a signal handler raises arrives between any two steps of
+    the main thread. In the middle of pool.submit() it can leave a lock of the
+    pool held, and the process then never ends; between taking an answer and
+    writing it, the answer is lost; and on the backward jump of a loop whose
+    body ends in an ``if``, Python 3.14 runs neither the except nor the finally
+    clause around that loop (python/cpython issue 130279, seen with 3.14.4),
+    so that nothing of what waited is written. So this handler only raises
+    while a sequential replay is inside a request, which the signal has to
+    end: the exception then comes out of a call. Everywhere else it notes the
+    signal, and the replay stops at its next step (``check``).
+
+    timeout(1) sends its signal to the replay and then once more to the
+    replay's process group, and a second Ctrl-C does the same: after the first
+    signal another one changes nothing. Only when the replay has still not
+    begun to stop ``GRACE`` seconds later does a signal end it there and then:
+    the main thread is then held up somewhere that does not look."""
+
+    GRACE = 2.0
+
+    def __init__(self):
+        self.signum = None  # the signal that asked to stop
+        self.at = None  # when it came, on the monotonic clock
+        self.in_request = False  # a sequential replay is inside a request
+        self.wake = None  # with workers: wakes the loop that waits for an answer
+        self.noticed = False  # the replay has begun to stop
+
+    def __call__(self, signum, frame):
+        if self.signum is None:
+            self.signum, self.at = signum, time.monotonic()
+            if self.wake is not None:
+                self.wake()
+            if self.in_request:
+                raise self.stopping()
+        elif not self.noticed and time.monotonic() - self.at >= self.GRACE:
+            raise self.stopping()
+
+    def exception(self):
+        """What ends the replay: KeyboardInterrupt, as Ctrl-C always did, or the
+        exit status that a shell gives a program which SIGTERM ended."""
+        if self.signum == signal.SIGINT:
+            return KeyboardInterrupt()
+        return SystemExit(128 + self.signum)
+
+    def stopping(self):
+        """The replay begins to stop here. What follows keeps the answers that
+        came in, and no later signal may cut that short."""
+        self.noticed = True
+        return self.exception()
+
+    def check(self):
+        """Stop here when a signal has asked for it."""
+        if self.signum is not None:
+            raise self.stopping()
+
+
+def stop_workers(pool):
+    """Stop the pool without waiting for requests that are still in flight."""
+    processes = list((getattr(pool, "_processes", None) or {}).values())
+    pool.shutdown(wait=False, cancel_futures=True)
+    for process in processes:
+        process.terminate()
+
+
+def replay_all(queries, settings, pool=None, workers=1, held=None, stop=None):
+    """Replay the list; yields (record, check time, rewrite time) per request,
+    in list order.
+
+    Without a pool the requests are sent one after the other. With a pool, up
+    to ``workers`` reads are in flight at a time. Requests are handed out in
+    list order, and a request that is not a read runs alone: it waits until
+    every request before it has been answered, and nothing else starts until
+    it is done. Every read therefore sees the data it sees in a sequential
+    replay.
+
+    ``held`` (a dict) receives, by number in the list, the answers that came in
+    while a request before them was still in flight and that have not been
+    yielded yet. When the replay is stopped, they are still in it.
+
+    ``stop`` (a Stop) tells when a signal has asked the replay to end. It then
+    raises what Stop.exception gives instead of sending a next request. With a
+    pool that never happens between an answer and the yield that hands it on;
+    without one, the signal ends the request that is in flight."""
+    stop = stop or Stop()
+    if pool is None:
+        for seq, query in enumerate(queries, 1):
+            # A signal ends the request that is being replayed. Between two
+            # requests it is only noted, so that a request that was answered
+            # is always handed on.
+            stop.in_request = True
+            try:
+                stop.check()
+                answer = replay_one(seq, query, settings)
+            finally:
+                stop.in_request = False
+            yield answer
+        return
+    # Reads are handed to the pool ahead of the workers, so that a worker
+    # finds its next request waiting and does not stand still until this
+    # process has seen its last answer. Only ``workers`` of them are in flight.
+    ahead = workers
+    answered = queue.SimpleQueue()
+    handed_out = {}
+    finished = held if held is not None else {}
+    next_seq = 1
+    # A signal wakes the wait for an answer. SimpleQueue.put may be called from a
+    # signal handler: it is reentrant.
+    stop.wake = lambda: answered.put(None)
+
+    def collect():
+        future = answered.get()
+        if future is None:
+            stop.check()  # woken by a signal
+            return
+        finished[handed_out.pop(future)] = future.result()
+
+    def in_order():
+        nonlocal next_seq
+        while next_seq in finished:
+            stop.check()  # what is left stays in ``finished``, for the caller to keep
+            record, check_time, rewrite_time = finished.pop(next_seq)
+            record["sparql"] = queries[next_seq - 1]["sparql"]
+            next_seq += 1
+            yield record, check_time, rewrite_time
+
+    try:
+        for seq, query in enumerate(queries, 1):
+            alone = classify(query["sparql"]) != "select"
+            while handed_out and (alone or len(handed_out) >= workers + ahead):
+                collect()
+                yield from in_order()
+            stop.check()
+            future = pool.submit(_worker_replay, seq, query)
+            handed_out[future] = seq
+            future.add_done_callback(answered.put)
+            if alone:
+                collect()
+                yield from in_order()
+        while handed_out:
+            collect()
+            yield from in_order()
+    except BaseException:
+        # stopped: keep the answers that have come in but were not collected
+        for future, seq in handed_out.items():
+            if future.done() and not future.cancelled() and future.exception() is None:
+                finished[seq] = future.result()
+        raise
+    finally:
+        stop.wake = None
+
+
+def result_line(record):
+    """The line of the results file for a record."""
+    out = dict(record)
+    out["duration_ms"] = round(out.pop("duration") * 1000, 3)
+    return json.dumps(out) + "\n"
 
 
 def request_list_id(queries):
@@ -310,7 +861,9 @@ def fmt_duration(seconds):
     return f"{seconds * 1000:.1f} ms"
 
 
-def print_kind_report(name, records, preview_length):
+def print_kind_report(name, records, preview_length, overlapping=False):
+    """``overlapping``: the requests were in flight at the same time, so their
+    durations add up to more than the time the replay took."""
     print(f"\n{name} queries: {len(records)}")
     if not records:
         print("  (none)")
@@ -318,7 +871,8 @@ def print_kind_report(name, records, preview_length):
     durations = [r["duration"] for r in records]
     errors = [r for r in records if r["error_class"]]
     succeeded = sorted(r["duration"] for r in records if not r["error_class"])
-    print(f"  total duration : {fmt_duration(sum(durations))}")
+    print(f"  total duration : {fmt_duration(sum(durations))}"
+          + (" (added up over requests that overlap)" if overlapping else ""))
     print(f"  succeeded      : {len(succeeded)} in "
           f"{fmt_duration(sum(succeeded))}")
     if errors:
@@ -386,12 +940,14 @@ def timeline(records, blocks):
     return rows
 
 
-def print_timeline(records, blocks):
+def print_timeline(records, blocks, overlapping=False):
     rows = timeline(records, blocks)
     if len(rows) < 2:
         return
     print(f"\nTimeline: {len(rows)} blocks of consecutive requests "
-          f"(read durations: reads that succeeded)")
+          f"(read durations: reads that succeeded"
+          + ("; block time: the durations added up, of requests that overlap"
+             if overlapping else "") + ")")
     print(f"  {'requests':>15} {'started (UTC)':>14} {'reads':>7} "
           f"{'updates':>8} {'failed':>7} {'read median':>12} "
           f"{'read p95':>11} {'block time':>11}")
@@ -408,8 +964,9 @@ def print_timeline(records, blocks):
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Replay SPARQL queries from an Elasticsearch http-log "
-                    "index against a SPARQL endpoint, sequentially, with "
-                    "timing statistics per query kind.")
+                    "index against a SPARQL endpoint, one at a time or "
+                    "with --concurrency several at a time, with timing "
+                    "statistics per query kind.")
     parser.add_argument("--es", default="http://elasticsearch:9200",
                         help="Elasticsearch base URL "
                              "(default: http://elasticsearch:9200)")
@@ -438,6 +995,20 @@ def parse_args():
                              "Authorization header with every query sent "
                              "to the SPARQL endpoint (e.g. required by "
                              "QLever)")
+    parser.add_argument("--header", action="append", default=[],
+                        metavar="'NAME: VALUE'",
+                        help="Send this HTTP header with every request; "
+                             "repeat the option for more headers. With "
+                             "'mu-auth-sudo: true', sparql-parser and "
+                             "mu-authorization apply no access rules: a SELECT "
+                             "or ASK reaches the store with the same meaning, "
+                             "but an update becomes the service's own "
+                             "requests and delta messages (see the README, "
+                             "also for CONSTRUCT and DESCRIBE). The results "
+                             "file records the headers, without the value of "
+                             "one whose name suggests a credential "
+                             "(Authorization, Cookie, a name with token or "
+                             "key in it, ...)")
     parser.add_argument("--page-size", type=int, default=1000,
                         help="Elasticsearch page size while fetching "
                              "(default: 1000)")
@@ -520,7 +1091,44 @@ def parse_args():
                              "for a store that treats an IRI it has never "
                              "seen differently (QLever, with "
                              "--scope-encoding filter)")
-    return parser.parse_args()
+    parser.add_argument("--keep-alive", action="store_true",
+                        help="Send the reads over a connection that stays "
+                             "open, as a proxy with a connection pool does, "
+                             "instead of over a new connection per request: "
+                             "one connection, or one per worker process "
+                             "with --concurrency. Updates, and requests of "
+                             "an unknown kind, still get a new connection "
+                             "each. The kept connections go straight to the "
+                             "store, without the proxy of http_proxy and "
+                             "the like. Compare the results with those of a "
+                             "replay without it on the same store")
+    parser.add_argument("--concurrency", type=int, default=1, metavar="N",
+                        help="Replay with up to N requests in flight at a "
+                             "time, each from its own worker process "
+                             "(default: 1, one after the other). Requests "
+                             "are handed out in list order; a request that "
+                             "is not a read runs alone, so every read sees "
+                             "the data it sees in a sequential replay. A "
+                             "new request starts when one has been "
+                             "answered: this measures how much the store "
+                             "answers per second, not how long a user would "
+                             "wait at a given rate of requests. Compare the "
+                             "results with those of a sequential replay on "
+                             "the same store. A worker checks an answer "
+                             "before it sends its next request, so large "
+                             "answers lower the number in flight; the "
+                             "report gives it. --no-answer-check leaves the "
+                             "workers and the machine to the requests")
+    args, extra = parser.parse_known_args()
+    if extra:
+        if args.header or args.access_token:
+            # not shown: with the quotes of --header 'NAME: VALUE' forgotten,
+            # these are the words of its value, which may be a credential
+            parser.error(f"{len(extra)} unrecognized argument{'s' if len(extra) > 1 else ''}, not shown as "
+                         f"{'they' if len(extra) > 1 else 'it'} may be part of a credential. "
+                         f"Quote a header that holds spaces: --header 'NAME: VALUE'")
+        parser.error("unrecognized arguments: " + " ".join(extra))
+    return args
 
 
 def main():
@@ -533,6 +1141,16 @@ def main():
             sys.exit(f"{', '.join(window)}: not possible with --queries-file. "
                      f"These options select requests in Elasticsearch; a "
                      f"file is replayed as a whole.")
+    if args.concurrency < 1:
+        sys.exit("--concurrency: give 1 or more requests at a time")
+    if args.access_token:
+        # as for a --header value, the white space around it is not part of
+        # it: "$(cat file)" keeps the carriage return of a Windows line end
+        args.access_token = args.access_token.strip()
+    try:
+        headers = parse_headers(args.header, args.access_token)
+    except ValueError as exc:
+        sys.exit(str(exc))
     now = datetime.now(timezone.utc)
     cutoff = (parse_timestamp(args.until, now, "--until") if args.until
               else now)
@@ -627,10 +1245,23 @@ def main():
               f"with --queries-file.")
         return
 
+    settings = Settings(
+        target=args.target, timeout=args.timeout,
+        access_token=args.access_token, pad_scope=args.pad_scope,
+        pad_graphs=pad_graphs, scope_encoding=args.scope_encoding,
+        answer_check=not args.no_answer_check,
+        max_answer_bytes=int(args.max_answer_mb * 1024 * 1024),
+        keep_alive=args.keep_alive, headers=headers)
+    warm_up(args.target)
+    # one request to see that the endpoint answers, sent the way the reads
+    # will be sent; the replay itself opens its own connections
     _, status, error, _, _ = replay_query(args.target,
                                           "SELECT * WHERE {} LIMIT 1",
                                           "select", args.timeout,
-                                          access_token=args.access_token)
+                                          access_token=args.access_token,
+                                          connection=kept_connection(settings),
+                                          extra_headers=headers)
+    close_kept_connection()
     if error or status is None or not 200 <= status < 300:
         sys.exit(f"Cannot reach SPARQL endpoint {args.target}: "
                  f"{error or status}")
@@ -644,89 +1275,98 @@ def main():
             meta, target=args.target, label=args.label,
             answer_check=not args.no_answer_check,
             scope_encoding=args.scope_encoding,
-            pad_scope=args.pad_scope, pad_graphs=args.pad_graphs)}) + "\n")
+            pad_scope=args.pad_scope, pad_graphs=args.pad_graphs,
+            concurrency=args.concurrency,
+            keep_alive=args.keep_alive,
+            headers=recorded_headers(headers, args.access_token))}) + "\n")
 
     stats = {"select": [], "update": [], "other": []}
     in_order = []
     kind_counts = {"select": 0, "update": 0, "other": 0}
     error_count = 0
-    check_time = 0.0  # spent on answer signatures; kept out of the wall time
-    rewrite_time = 0.0  # spent on padding and rewriting scopes; likewise
-    max_answer_bytes = int(args.max_answer_mb * 1024 * 1024)
+    # Time spent on answer signatures and on padding and rewriting scopes. A
+    # sequential replay keeps both out of the wall time. With several requests
+    # at a time the workers spend it while other requests are in flight, so it
+    # cannot be taken out.
+    check_time = rewrite_time = 0.0
+    sequential = args.concurrency == 1
+    pool = None if sequential else start_workers(settings, args.concurrency)
     replay_start = time.perf_counter()
 
-    for seq, query in enumerate(queries, 1):
-        kind = classify(query["sparql"])
-        form = first_keyword(query["sparql"]) if kind == "select" else None
-        sent, scope_note, padded, pad_note = query["sparql"], None, False, None
-        rewrite_start = time.perf_counter()
-        if kind == "select" and args.pad_scope > 0:
-            longer, pad_note = scope.pad_scope(sent, args.pad_scope,
-                                               pad_graphs)
-            if longer is not None:
-                sent, padded = longer, True
-        if kind == "select" and args.scope_encoding != "from":
-            rewritten, scope_note = scope.rewrite_scope(sent,
-                                                        args.scope_encoding)
-            sent = rewritten or sent
-        rewrite_time += time.perf_counter() - rewrite_start
-        replayed_at = iso_millis(datetime.now(timezone.utc))
-        duration, status, error, content_type, body = replay_query(
-            args.target, sent, kind, args.timeout,
-            access_token=args.access_token, form=form)
-        # Parsed after the request's clock has stopped; the time it takes is
-        # added up separately and left out of the wall time and of "elapsed".
-        answer = {}
-        if kind != "update" and not args.no_answer_check:
-            check_start = time.perf_counter()
-            answer = answers.answer_signature(form, status, content_type, body,
-                                              max_bytes=max_answer_bytes)
-            check_time += time.perf_counter() - check_start
-        body = None  # do not hold a large answer until the next request
-        record = {
-            "seq": seq,
-            "replayed_at": replayed_at,
-            "_id": query["_id"],
-            "event_start": query["event_start"],
-            "original_method": query["method"],
-            "kind": kind,
-            "form": form,
-            "duration": duration,
-            "status": status,
-            "error": error,
-            "error_class": answers.error_class(status, error,
-                                               answer.get("body_error")),
-            "sparql": query["sparql"],
-        }
-        record.update(answer)
-        if scope_note:
-            record["scope"] = scope_note  # "sparql" stays the captured text
-        if padded:
-            record["padded"] = True
-        elif pad_note not in (None, "no FROM list"):
-            record["pad_note"] = pad_note  # has a FROM list and was sent as it is
-        stats[kind].append(record)
-        in_order.append(record)
-        kind_counts[kind] += 1
-        if record["error_class"]:
-            error_count += 1
-        if results_file:
-            out = dict(record)
-            out["duration_ms"] = round(out.pop("duration") * 1000, 3)
-            results_file.write(json.dumps(out) + "\n")
-        if seq % args.progress_every == 0:
-            elapsed = (time.perf_counter() - replay_start - check_time
-                       - rewrite_time)
-            print(f"[{seq}/{len(queries)}] select={kind_counts['select']} "
-                  f"update={kind_counts['update']} "
-                  f"other={kind_counts['other']} errors={error_count} "
-                  f"elapsed={elapsed:.1f}s last={fmt_duration(duration)}",
-                  flush=True)
+    def elapsed():
+        spent = time.perf_counter() - replay_start
+        return spent - check_time - rewrite_time if sequential else spent
 
-    wall_time = (time.perf_counter() - replay_start - check_time
-                 - rewrite_time)
-    if results_file:
-        results_file.close()
+    held = {}  # answers that wait for a request before them, with --concurrency
+    stop = Stop()
+    previous_handlers = {}
+    if threading.current_thread() is threading.main_thread():  # only the main thread can set a handler
+        # only where the signal ends the replay anyway: not where it is ignored,
+        # or where a program that calls main() handles it itself
+        for signum, default in ((signal.SIGINT, signal.default_int_handler),
+                                (signal.SIGTERM, signal.SIG_DFL)):
+            if signal.getsignal(signum) == default:
+                previous_handlers[signum] = signal.signal(signum, stop)
+    replay = replay_all(queries, settings, pool, args.concurrency, held, stop)
+    try:
+        for record, check_seconds, rewrite_seconds in replay:
+            check_time += check_seconds
+            rewrite_time += rewrite_seconds
+            kind = record["kind"]
+            stats[kind].append(record)
+            in_order.append(record)
+            kind_counts[kind] += 1
+            if record["error_class"]:
+                error_count += 1
+            if results_file:
+                results_file.write(result_line(record))
+            if record["seq"] % args.progress_every == 0:
+                print(f"[{record['seq']}/{len(queries)}] "
+                      f"select={kind_counts['select']} "
+                      f"update={kind_counts['update']} "
+                      f"other={kind_counts['other']} errors={error_count} "
+                      f"elapsed={elapsed():.1f}s "
+                      f"last={fmt_duration(record['duration'])}", flush=True)
+        wall_time = elapsed()
+    except BaseException as stopped:
+        # from here on a signal changes nothing: what follows keeps what was answered
+        stop.noticed, stop.in_request = True, False
+        replay.close()  # it keeps in ``held`` what had come in
+        # Answers that came in while a request before them was still in flight
+        # have not been written yet. Keep them, in list order, with a gap where
+        # a request had no answer yet. This comes first: stopping the workers
+        # is what could go wrong.
+        if results_file:
+            try:
+                for seq in sorted(held):
+                    record = held[seq][0]
+                    record["sparql"] = queries[seq - 1]["sparql"]
+                    results_file.write(result_line(record))
+            except OSError:
+                pass  # the results file itself failed; that error follows
+        if pool is not None:
+            stop_workers(pool)  # do not wait for what is still in flight
+        answered = f"{len(in_order) + len(held)} of {len(queries)} requests had been answered"
+        broken = isinstance(stopped, concurrent.futures.process.BrokenProcessPool)
+        if stop.signum is not None:
+            print(f"Stopped by {signal.Signals(stop.signum).name} after {answered}.", file=sys.stderr, flush=True)
+            if broken:
+                # the signal reached the workers as well, and ended them
+                # before this process got to stop
+                raise stop.exception() from None
+        elif broken:
+            sys.exit(f"A worker process stopped unexpectedly after {answered}; "
+                     f"the replay was not completed.")
+        raise
+    else:
+        if pool is not None:
+            pool.shutdown()
+    finally:
+        close_kept_connection()
+        if results_file:
+            results_file.close()
+        for signum, handler in previous_handlers.items():
+            signal.signal(signum, handler)
 
     print(f"\nSPARQL replay report")
     print(f"====================")
@@ -739,6 +1379,8 @@ def main():
         print(f"Cutoff        : {cutoff_iso}")
     print(f"Replay target : {args.target}"
           + (f" ({args.label})" if args.label else ""))
+    if headers or args.access_token:
+        print(f"Headers sent  : {'; '.join(recorded_headers(headers, args.access_token))}")
     print(f"Request list  : id {list_id}")
     if args.pad_scope > 0:
         padded = sum(1 for r in stats["select"] if r.get("padded"))
@@ -764,17 +1406,43 @@ def main():
             print(f"                {failed} of the rewritten reads failed; "
                   f"an unchanged replay shows whether the encoding is why")
     order = "in file order" if args.queries_file else "ordered by event.start"
-    print(f"Queries       : {len(queries)} replayed sequentially ({order})")
+    if sequential:
+        print(f"Queries       : {len(queries)} replayed sequentially ({order})")
+        aside = "not included in the wall time"
+    else:
+        alone = len(queries) - len(stats["select"])
+        print(f"Queries       : {len(queries)} replayed with up to "
+              f"{args.concurrency} at a time ({order}; {alone} requests "
+              f"that are not reads ran alone)")
+        aside = ("added up over the workers, which spend it between their "
+                 "requests, within the wall time")
+    if args.keep_alive:
+        opened = sum(1 for r in in_order if r.get("opened_connection"))
+        twice = sum(1 for r in in_order if r.get("sent_twice"))
+        print(f"Connections   : kept open; {opened} opened for "
+              f"{len(stats['select'])} reads"
+              + (f"; {twice} reads went out a second time, because a kept "
+                 f"connection closed before their answer" if twice else ""))
     print(f"Errors        : {error_count}")
     print(f"Wall time     : {wall_time:.1f} s")
+    if not sequential and wall_time > 0:
+        in_requests = sum(r["duration"] for r in in_order)
+        failed = (f"; the {error_count} that failed are not counted"
+                  if error_count else "")
+        print(f"Throughput    : "
+              f"{(len(in_order) - error_count) / wall_time:.1f} requests/s "
+              f"(requests that succeeded / wall time{failed})")
+        print(f"In flight     : {in_requests / wall_time:.1f} requests on "
+              f"average (time in requests / wall time)")
     if check_time:
-        print(f"Answer check  : {check_time:.1f} s (not included in the wall time)")
+        print(f"Answer check  : {check_time:.1f} s ({aside})")
     if args.pad_scope > 0 or args.scope_encoding != "from":
-        print(f"Scope rewrite : {rewrite_time:.1f} s (not included in the wall time)")
+        print(f"Scope rewrite : {rewrite_time:.1f} s ({aside})")
     for kind in ("select", "update", "other"):
         print_kind_report(kind.upper(), stats[kind],
-                          args.query_preview_length)
-    print_timeline(in_order, args.timeline_blocks)
+                          args.query_preview_length,
+                          overlapping=not sequential and kind == "select")
+    print_timeline(in_order, args.timeline_blocks, overlapping=not sequential)
     if args.results_file:
         print(f"\nPer-query timing and answer records written to "
               f"{args.results_file}")

@@ -368,6 +368,8 @@ def error_class(status, error, body_error=None):
         return "timeout" if TIMEOUT_IN_BODY in body_error else "invalid-body"
     if _TIMEOUT_RE.search(_store_message(error)):
         return "timeout"  # QLever answers 429 "Operation timed out", Virtuoso names its time limits
+    if 300 <= status < 400:
+        return "redirect"  # not followed by the replay
     if status in (401, 403):
         return "auth"
     if status == 406:
