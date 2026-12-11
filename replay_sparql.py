@@ -58,6 +58,14 @@ With ``--keep-alive`` the reads of a process go over one connection that stays
 open, as a proxy with a connection pool sends them, instead of over a new
 connection per request. Updates, and requests of an unknown kind, still get a
 new connection each.
+
+With ``--union-default-graph`` a request that does not name the graphs it
+reads carries the parameter that makes Oxigraph read all graphs, as Virtuoso
+and QLever do without being asked (see scope.union_parameter).
+
+When a store names the row limit of an answer in a header, as Virtuoso does
+for an answer that has as many rows as its limit allows, the record keeps it:
+such an answer may be cut short (see answers.at_row_limit).
 """
 
 import argparse
@@ -248,7 +256,6 @@ class KeptConnection:
         self.connection = None
         self.opened = 0  # connections opened so far
         self.resent = 0  # requests sent a second time, on a new connection
-        self.location = None  # the Location header of the last answer, if it had one
 
     def close(self):
         if self.connection is not None:
@@ -266,7 +273,7 @@ class KeptConnection:
 
     def post(self, data, headers):
         """Send a form POST and read the whole answer; returns (status,
-        content type, body)."""
+        headers, body)."""
         while True:
             reused = self.idle()
             try:
@@ -302,8 +309,7 @@ class KeptConnection:
                 raise
             if response.will_close:
                 self.close()
-            self.location = response.headers.get("Location")
-            return response.status, response.headers.get("Content-Type"), body
+            return response.status, response.headers, body
 
 
 # Headers a --header may not give: the ones the replay sets itself, and the
@@ -379,16 +385,37 @@ def recorded_headers(pairs, access_token=None):
     return [f"{name}: {'(not recorded)' if is_secret(name) else value}" for name, value in pairs]
 
 
+# The headers in which Virtuoso names the row limit of an answer, and the key
+# of each in a record (see answers.at_row_limit).
+ROW_LIMIT_HEADERS = (("X-SPARQL-MaxRows", "max_rows"),
+                     ("X-SPARQL-MaxRows-Limit", "max_rows_limit"))
+
+
+def row_limits(headers):
+    """What the headers of an answer say about the row limit it ran with, as
+    the keys of a record; {} when they say nothing."""
+    found = {}
+    for name, key in ROW_LIMIT_HEADERS:
+        value = (headers.get(name) or "").strip()
+        if value.isascii() and value.isdigit() and len(value) <= 18 and int(value) > 0:
+            found[key] = int(value)
+    return found
+
+
 def replay_query(target, sparql, kind, timeout, access_token=None, form=None, connection=None,
-                 extra_headers=()):
-    """Send one request. Returns (duration, status, error, content_type, body);
-    the body is only kept for successful responses and is read inside the timing.
+                 extra_headers=(), parameter=None):
+    """Send one request. Returns (duration, status, error, content_type, body,
+    limits); the body is only kept for successful responses and is read inside
+    the timing. ``limits`` is what a successful response says about its row
+    limit (see row_limits).
 
     A read goes over ``connection`` (a KeptConnection) when one is given, and
     otherwise over a new connection. An update, and a request of an unknown
     kind that may be one, always gets a new connection: a KeptConnection may
     send a request twice, and a write must not be applied twice.
-    ``extra_headers`` are (name, value) pairs from parse_headers, sent as well."""
+    ``extra_headers`` are (name, value) pairs from parse_headers, sent as well.
+    ``parameter`` names a request parameter to send next to the text, with the
+    value true (see scope.union_parameter)."""
     if kind == "update":
         params = {"update": sparql}
         accept = "*/*"
@@ -396,27 +423,32 @@ def replay_query(target, sparql, kind, timeout, access_token=None, form=None, co
         params = {"query": sparql}
         accept = (GRAPH_ACCEPT if form in ("construct", "describe")
                   else "application/sparql-results+json")
+    if parameter:
+        params[parameter] = "true"
     data = urllib.parse.urlencode(params).encode()
     headers = {"Content-Type": "application/x-www-form-urlencoded", "Accept": accept}
     if access_token:
         headers["Authorization"] = f"Bearer {access_token}"
     headers.update(extra_headers)
     req = urllib.request.Request(target, data=data, method="POST", headers=headers)
-    content_type, body = None, b""
+    content_type, body, limits = None, b"", {}
     start = time.perf_counter()
     try:
         if connection is not None and kind == "select":
-            status, content_type, body = connection.post(data, headers)
-            error = None
-            if not 200 <= status < 300:
+            status, answered, body = connection.post(data, headers)
+            content_type, error = answered.get("Content-Type"), None
+            if 200 <= status < 300:
+                limits = row_limits(answered)
+            else:
                 error, body = summarize(body.decode("utf-8", "replace"), 2000), b""
                 if 300 <= status < 400:
-                    error = not_followed(connection.location)
+                    error = not_followed(answered.get("Location"))
         else:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 body = resp.read()
                 status, error = resp.status, None
                 content_type = resp.headers.get("Content-Type")
+                limits = row_limits(resp.headers)
     except urllib.error.HTTPError as exc:
         try:
             detail = exc.read().decode("utf-8", "replace")
@@ -432,9 +464,9 @@ def replay_query(target, sparql, kind, timeout, access_token=None, form=None, co
     except http.client.HTTPException as exc:
         # the connection closed before the response was complete: a failed
         # request, not a short answer
-        status, error, body = None, f"incomplete response: {exc!r}"[:300], b""
+        status, error, body, limits = None, f"incomplete response: {exc!r}"[:300], b"", {}
     duration = time.perf_counter() - start
-    return duration, status, error, content_type, body
+    return duration, status, error, content_type, body, limits
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -472,8 +504,9 @@ def warm_up(target):
 # What replaying one request needs to know, the same for every request of a run.
 Settings = collections.namedtuple(
     "Settings", "target timeout access_token pad_scope pad_graphs "
-                "scope_encoding answer_check max_answer_bytes keep_alive headers",
-    defaults=((),))
+                "scope_encoding answer_check max_answer_bytes keep_alive headers "
+                "union_default_graph",
+    defaults=((), False))
 
 _kept_connection = None  # of this process, with --keep-alive
 
@@ -501,13 +534,19 @@ def replay_one(seq, query, settings):
     """Replay request number ``seq`` of the list.
 
     Returns (record, seconds spent on the answer signature, seconds spent on
-    padding and rewriting the scope). Neither is part of the request's
-    duration: the scope is written before the clock starts and the answer is
-    parsed after it has stopped."""
+    padding and rewriting the scope and on deciding whether the request reads
+    all graphs). Neither is part of the request's duration: the request is
+    written before the clock starts and the answer is parsed after it has
+    stopped."""
     kind = classify(query["sparql"])
     form = first_keyword(query["sparql"]) if kind == "select" else None
     sent, scope_note, padded, pad_note = query["sparql"], None, False, None
+    parameter = union_note = None
     rewrite_start = time.perf_counter()
+    if settings.union_default_graph:
+        # decided on the captured text: a read that is rewritten below had a
+        # FROM list, and its new text names a graph for every pattern
+        parameter, union_note = scope.union_parameter(sent, update=kind == "update")
     if kind == "select" and settings.pad_scope > 0:
         longer, pad_note = scope.pad_scope(sent, settings.pad_scope,
                                            settings.pad_graphs)
@@ -521,10 +560,10 @@ def replay_one(seq, query, settings):
     connection = kept_connection(settings)
     opened, resent = (connection.opened, connection.resent) if connection else (0, 0)
     replayed_at = iso_millis(datetime.now(timezone.utc))
-    duration, status, error, content_type, body = replay_query(
+    duration, status, error, content_type, body, limits = replay_query(
         settings.target, sent, kind, settings.timeout,
         access_token=settings.access_token, form=form, connection=connection,
-        extra_headers=settings.headers)
+        extra_headers=settings.headers, parameter=parameter)
     answer, check_time = {}, 0.0
     if kind != "update" and settings.answer_check:
         check_start = time.perf_counter()
@@ -548,6 +587,11 @@ def replay_one(seq, query, settings):
         "sparql": query["sparql"],
     }
     record.update(answer)
+    record.update(limits)  # max_rows, max_rows_limit: the row limit the store named
+    if parameter:
+        record["union"] = True  # sent with the parameter that reads all graphs
+    elif union_note:
+        record["union_note"] = union_note  # may need that parameter, and went out without it
     if scope_note:
         record["scope"] = scope_note  # "sparql" stays the captured text
     if padded:
@@ -900,6 +944,15 @@ def print_kind_report(name, records, preview_length, overlapping=False):
         empty = sum(1 for r in checked
                     if r["answer"] != "boolean" and r.get("rows") == 0)
         print(f"  answers checked: {len(checked)} ({empty} without rows)")
+    limited = collections.Counter(answers.at_row_limit(r) for r in records
+                                  if not r["error_class"])
+    del limited[None]
+    if limited:
+        # the store named its row limit with these answers, and they have that
+        # many rows: it may have cut them short, and answered HTTP 200
+        print(f"  at a row limit : {sum(limited.values())} may be cut short ("
+              + ", ".join(f"{count} at the store's limit of {limit} rows"
+                          for limit, count in sorted(limited.items())) + ")")
     print("  10 longest requests:")
     top = heapq.nlargest(10, records, key=lambda r: r["duration"])
     for i, r in enumerate(top, 1):
@@ -1102,6 +1155,19 @@ def parse_args():
                              "store, without the proxy of http_proxy and "
                              "the like. Compare the results with those of a "
                              "replay without it on the same store")
+    parser.add_argument("--union-default-graph", action="store_true",
+                        help="For Oxigraph, which reads only its default graph "
+                             "when a request names no graphs, where Virtuoso "
+                             "and QLever read all graphs. Send the parameter "
+                             "union-default-graph with every read that has no "
+                             "FROM or FROM NAMED, and using-union-graph with "
+                             "every update that has a WHERE and no USING or "
+                             "WITH. Requests that name their graphs go out as "
+                             "they are: with the parameter Oxigraph would "
+                             "ignore a FROM list and refuse a USING or WITH. "
+                             "Do not start Oxigraph itself with "
+                             "--union-default-graph, which does that to every "
+                             "request")
     parser.add_argument("--concurrency", type=int, default=1, metavar="N",
                         help="Replay with up to N requests in flight at a "
                              "time, each from its own worker process "
@@ -1251,16 +1317,17 @@ def main():
         pad_graphs=pad_graphs, scope_encoding=args.scope_encoding,
         answer_check=not args.no_answer_check,
         max_answer_bytes=int(args.max_answer_mb * 1024 * 1024),
-        keep_alive=args.keep_alive, headers=headers)
+        keep_alive=args.keep_alive, headers=headers,
+        union_default_graph=args.union_default_graph)
     warm_up(args.target)
     # one request to see that the endpoint answers, sent the way the reads
     # will be sent; the replay itself opens its own connections
-    _, status, error, _, _ = replay_query(args.target,
-                                          "SELECT * WHERE {} LIMIT 1",
-                                          "select", args.timeout,
-                                          access_token=args.access_token,
-                                          connection=kept_connection(settings),
-                                          extra_headers=headers)
+    _, status, error, _, _, _ = replay_query(args.target,
+                                             "SELECT * WHERE {} LIMIT 1",
+                                             "select", args.timeout,
+                                             access_token=args.access_token,
+                                             connection=kept_connection(settings),
+                                             extra_headers=headers)
     close_kept_connection()
     if error or status is None or not 200 <= status < 300:
         sys.exit(f"Cannot reach SPARQL endpoint {args.target}: "
@@ -1278,6 +1345,7 @@ def main():
             pad_scope=args.pad_scope, pad_graphs=args.pad_graphs,
             concurrency=args.concurrency,
             keep_alive=args.keep_alive,
+            union_default_graph=args.union_default_graph,
             headers=recorded_headers(headers, args.access_token))}) + "\n")
 
     stats = {"select": [], "update": [], "other": []}
@@ -1405,6 +1473,19 @@ def main():
         if failed:
             print(f"                {failed} of the rewritten reads failed; "
                   f"an unchanged replay shows whether the encoding is why")
+    if args.union_default_graph:
+        with_parameter = collections.Counter(r["kind"] for r in in_order if r.get("union"))
+        updates = with_parameter["update"]
+        reads = sum(with_parameter.values()) - updates
+        print(f"All graphs    : {scope.UNION_READ} sent with "
+              f"{reads} request{' that has' if reads == 1 else 's that have'} no FROM, "
+              f"{scope.UNION_UPDATE} with {updates} "
+              f"update{' that has' if updates == 1 else 's that have'} a WHERE "
+              f"and no USING or WITH")
+        without = collections.Counter(r["union_note"] for r in in_order if r.get("union_note"))
+        for note, count in without.most_common():
+            print(f"                {count} request{'' if count == 1 else 's'} went out "
+                  f"without it and may read nothing: {note}")
     order = "in file order" if args.queries_file else "ordered by event.start"
     if sequential:
         print(f"Queries       : {len(queries)} replayed sequentially ({order})")
@@ -1438,6 +1519,8 @@ def main():
         print(f"Answer check  : {check_time:.1f} s ({aside})")
     if args.pad_scope > 0 or args.scope_encoding != "from":
         print(f"Scope rewrite : {rewrite_time:.1f} s ({aside})")
+    elif args.union_default_graph:  # nothing was rewritten: the time to decide per request
+        print(f"Scope check   : {rewrite_time:.1f} s ({aside})")
     for kind in ("select", "update", "other"):
         print_kind_report(kind.upper(), stats[kind],
                           args.query_preview_length,

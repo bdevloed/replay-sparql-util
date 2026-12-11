@@ -42,6 +42,10 @@ them correctly. Always compare the answers of a rewritten replay with those of
 the unchanged one (compare_results.py): that is how these problems were found.
 
 Command line, to see what a query becomes:  scope.py filter|union < query.rq
+
+Apart from the rewriting, union_parameter() tells which requests name no graphs
+to read, and so need a request parameter on Oxigraph to read what they read on
+Virtuoso and QLever.
 """
 
 import collections
@@ -60,7 +64,9 @@ _TOKEN_RE = re.compile(r"""
                |"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')
   | (?P<var>[?$]\w+)
   | (?P<bnode>_:[\w-]+(?:\.[\w-]+)*)
-  | (?P<pname>(?:[^\W\d_][\w-]*(?:\.[\w-]+)*)?:(?:(?:[\w:%-]|\\.)(?:[\w:%-]|\\.|\.(?=[\w:%\\-]))*)?)
+  | (?P<pname>(?:[^\W\d_][\w\u00B7\u0300-\u036F\u203F\u2040-]*(?:\.[\w\u00B7\u0300-\u036F\u203F\u2040-]+)*)?
+              :(?:(?:[\w:%-]|\\.)
+                  (?:[\w:%\u00B7\u0300-\u036F\u203F\u2040-]|\\.|\.(?=[\w:%\\\u00B7\u0300-\u036F\u203F\u2040-]))*)?)
   | (?P<number>[+-]?(?:\d+\.\d+|\.\d+|\d+)(?:[eE][+-]?\d+)?)
   | (?P<word>[^\W\d]\w*)
   | (?P<lang>@[A-Za-z]+(?:-[A-Za-z0-9]+)*)
@@ -434,6 +440,60 @@ def rewrite_scope(sparql, encoding):
     if text is None:
         return None, "no FROM list"
     return text, "rewritten"
+
+
+UNION_READ = "union-default-graph"
+UNION_UPDATE = "using-union-graph"
+MIXED = "one operation names its graphs with USING or WITH, another reads without"
+
+
+def union_parameter(sparql, update=False):
+    """The request parameter that makes Oxigraph read all graphs for a request
+    that does not name the graphs it reads.
+
+    Virtuoso and QLever evaluate such a request over all graphs. Oxigraph
+    evaluates it over its default graph, which holds nothing in a store that
+    keeps everything in named graphs, unless the request carries this
+    parameter. With the parameter Oxigraph ignores the FROM list of a query
+    without a word, and refuses an update that has a USING or WITH. So it must
+    go with exactly the requests that name no graphs.
+
+    Returns (parameter, note):
+      a query without FROM or FROM NAMED       (UNION_READ, None)
+      a query with one                         (None, None)
+      an update with a WHERE and no USING or WITH anywhere
+                                               (UNION_UPDATE, None)
+      an update without a WHERE (INSERT DATA, CLEAR, ...), or one in which
+      every operation with a WHERE has a USING or WITH
+                                               (None, None)
+      an update in which one operation has a USING or WITH and another reads
+      without: no single request says both     (None, MIXED)
+      a text the tokenizer does not recognise  (None, "unsupported: ...")
+
+    A keyword counts where the grammar puts these clauses: outside every pair of
+    braces. Strings, IRIs and comments are skipped."""
+    try:
+        tokens = tokenize(sparql)
+    except Unsupported as reason:
+        return None, "unsupported: %s" % reason
+    depth, operations = 0, [set()]  # per operation of an update: its keywords outside braces
+    for token in tokens:
+        if token.kind == "punct" and token.text == "{":
+            depth += 1
+        elif token.kind == "punct" and token.text == "}":
+            depth -= 1
+        elif depth == 0 and update and token.kind == "punct" and token.text == ";":
+            operations.append(set())
+        elif depth == 0 and token.kind == "word":
+            operations[-1].add(token.text.lower())
+    if not update:
+        return (None, None) if "from" in operations[0] else (UNION_READ, None)
+    named = [bool(words & {"using", "with"}) for words in operations]
+    if not any("where" in words and not names for words, names in zip(operations, named)):
+        return None, None
+    if any(named):
+        return None, MIXED
+    return UNION_UPDATE, None
 
 
 PADDING_GRAPH = "<http://padding.invalid/graph/%d>"

@@ -15,6 +15,12 @@ Every matched read gets one verdict:
                                    often than the other
   not comparable                   LIMIT/OFFSET without ORDER BY cut the result:
                                    which rows come back is up to the store
+  not comparable                   one answer has as many rows as the row limit
+                                   its store named (Virtuoso's X-SPARQL-MaxRows)
+                                   and may be cut short, and the other one has
+                                   more distinct rows or is at a row limit too.
+                                   Two answers at the same limit are compared
+                                   when the query has an ORDER BY of its own
   different                        the answers differ
   failed on ... only / on both     no usable answer (HTTP error, timeout, or a
                                    2xx response whose body is not an answer)
@@ -28,7 +34,9 @@ covers those reads alone.
 
 An update that reaches one store only (it failed on the other, or it is missing
 from the other file) changes what later reads see. The report names the first
-such update and says how many differing reads come after it.
+such update and says how many differing reads come after it. It also names
+the first update that a replay with --union-default-graph had to send without
+that parameter: from there on the two stores may hold different data.
 """
 
 import argparse
@@ -44,6 +52,7 @@ IDENTICAL = "identical"
 NOTATION = "same values, different notation"
 DUPLICATES = "same rows, different duplicates"
 UNORDERED = "not comparable (LIMIT without ORDER BY)"
+ROW_LIMIT = "not comparable (at a store's row limit)"
 DIFFERENT = "different"
 FAILED_BOTH = "failed on both"
 FAILED_BASELINE = "failed on baseline only"
@@ -52,7 +61,7 @@ NOT_CHECKED = "not checked"
 UPDATE_OK = "accepted on both"
 
 COMPARABLE = (IDENTICAL, NOTATION, DUPLICATES)
-READ_ORDER = (IDENTICAL, NOTATION, DUPLICATES, UNORDERED, DIFFERENT,
+READ_ORDER = (IDENTICAL, NOTATION, DUPLICATES, UNORDERED, ROW_LIMIT, DIFFERENT,
               FAILED_CANDIDATE, FAILED_BASELINE, FAILED_BOTH, NOT_CHECKED)
 UPDATE_ORDER = (UPDATE_OK, FAILED_CANDIDATE, FAILED_BASELINE, FAILED_BOTH)
 
@@ -113,6 +122,31 @@ def verdict(base, cand):
     if base["set_hash"] == cand["set_hash"]:
         return DUPLICATES
     cut = answers.result_cut(base.get("sparql"))
+    base_limit, cand_limit = answers.at_row_limit(base), answers.at_row_limit(cand)
+    if base_limit is not None and cand_limit is not None:
+        # Each store may have cut its answer, and which rows it kept is up to
+        # the store. Not when the query orders its rows and both stopped at
+        # the same limit: the cut comes after the ordering (seen on Virtuoso
+        # 1.3.1), so the two answers compare like those to that query with
+        # that LIMIT.
+        if base_limit != cand_limit or not answers.own_order(base.get("sparql")):
+            return ROW_LIMIT
+    elif base_limit is not None or cand_limit is not None:
+        # One store may have cut its answer short: Virtuoso stops at its row
+        # limit and answers HTTP 200. The rows it returned are then rows of
+        # the whole answer. So when the other answer is whole and the two
+        # stores agree, it has more distinct rows: with fewer, or with as many
+        # that are not the same, the stores differ whether the cut happened or
+        # not.
+        short, other = (base, cand) if base_limit is not None else (cand, base)
+        if other["distinct_rows"] > short["distinct_rows"]:
+            return ROW_LIMIT
+        if cut is None:
+            return DIFFERENT
+        # the other answer is whole unless a LIMIT of the query itself cut it
+        whole = (not cut["inner"] and cut["offset"] == 0 and cut["limit"] is not None
+                 and other["rows"] < cut["limit"])
+        return DIFFERENT if whole else UNORDERED
     if cut is None:
         return DIFFERENT
     if cut["inner"]:
@@ -172,10 +206,18 @@ def describe(record):
     if record.get("answer") == "boolean":
         return "boolean %s" % str(record.get("boolean")).lower()
     if record.get("answer"):
-        return "%s %s (%s distinct)" % (record.get("rows"), record["answer"], record.get("distinct_rows"))
+        limit = answers.at_row_limit(record)
+        return "%s %s (%s distinct)%s" % (record.get("rows"), record["answer"], record.get("distinct_rows"),
+                                          "" if limit is None else ", at the store's row limit of %d" % limit)
     if record.get("answer_skipped"):
         return "answer not checked: %s" % record["answer_skipped"]
     return "ok"
+
+
+def same_counts(base, cand):
+    """Whether two answers have as many rows, and as many distinct ones."""
+    return (base.get("answer") == cand.get("answer") and base.get("rows") is not None
+            and (base.get("rows"), base.get("distinct_rows")) == (cand.get("rows"), cand.get("distinct_rows")))
 
 
 def first_candidate_only_update(baseline, candidate):
@@ -208,11 +250,17 @@ def compare(baseline, candidate, baseline_meta=None, candidate_meta=None):
         "updates": collections.Counter(),
         "state_divergence": None,
         "different_after_divergence": 0,
+        # an update from which the stores may hold different data, before any that makes it certain
+        "state_doubt": None,
+        "different_after_doubt": 0,
         "examples": collections.defaultdict(list),
         "timing": None,
         "timing_other_scope": None,
         "baseline_errors": collections.Counter(),
         "candidate_errors": collections.Counter(),
+        # answers that have as many rows as the row limit their store named, by that limit
+        "baseline_row_limits": collections.Counter(),
+        "candidate_row_limits": collections.Counter(),
     }
     # A candidate-only update after the last matched request cannot affect anything
     # compared here; extra_update_before is then None and nothing is flagged.
@@ -246,10 +294,33 @@ def compare(baseline, candidate, baseline_meta=None, candidate_meta=None):
         for side, record in (("baseline_errors", base), ("candidate_errors", cand)):
             if failed(record):
                 result[side][record.get("error_class") or "error"] += 1
+        for side, record in (("baseline_row_limits", base), ("candidate_row_limits", cand)):
+            if not update and not failed(record) and answers.at_row_limit(record) is not None:
+                result[side][answers.at_row_limit(record)] += 1
         if update and outcome in (FAILED_BASELINE, FAILED_CANDIDATE) and result["state_divergence"] is None:
             result["state_divergence"] = {"cause": outcome, "seq": base.get("seq"), "_id": key}
-        if not update and outcome == DIFFERENT and result["state_divergence"]:
-            result["different_after_divergence"] += 1
+        if (update and outcome == UPDATE_OK and result["state_divergence"] is None
+                and result["state_doubt"] is None):
+            # Accepted, but a replay could not give it the parameter that makes
+            # Oxigraph read all graphs. An Oxigraph then read nothing where the
+            # request names no graphs, and what another store did with such a
+            # request is its own: Virtuoso keeps a WITH or USING in force for
+            # the operations that follow it.
+            noted = [(side, record["union_note"]) for side, record in (("baseline", base), ("candidate", cand))
+                     if record.get("union_note")]
+            if noted:
+                parameter = f"without the parameter that makes Oxigraph read all graphs ({noted[0][1]})"
+                if len(noted) == 1:
+                    cause = (f"went to the {noted[0][0]} store {parameter}, so it can have changed something "
+                             f"else there than on the other store")
+                else:
+                    cause = (f"went to both stores {parameter}. When only one of the two is an Oxigraph, it can "
+                             f"have changed something else there")
+                result["state_doubt"] = {"cause": cause, "seq": base.get("seq"), "_id": key,
+                                         "sides": [side for side, _ in noted]}
+        if not update and outcome == DIFFERENT:
+            result["different_after_divergence"] += bool(result["state_divergence"])
+            result["different_after_doubt"] += bool(result["state_doubt"])
         untimed = not update and base.get("kind") in untimed_kinds
         if untimed:
             result["untimed_alone"] += 1
@@ -342,8 +413,10 @@ def print_report(args, result):
                 load += f", {result[f'{side}_in_flight']:.1f} in flight on average"
         kept_open.append(bool(meta.get("keep_alive")))
         connections = "reads over connections kept open" if kept_open[-1] else None
+        all_graphs = ("requests that name no graphs sent with Oxigraph's parameter to read all graphs"
+                      if meta.get("union_default_graph") else None)
         details = ", ".join(str(part) for part in (meta.get("label"), meta.get("target"), encoding, padding, load,
-                                                   connections) if part)
+                                                   connections, all_graphs) if part)
         print(f"{side.capitalize():<10}: {getattr(args, side)} ({result[f'{side}_requests']} requests"
               + (f"; {details}" if details else "") + ")")
     if all(lists) and lists[0] != lists[1]:
@@ -381,14 +454,31 @@ def print_report(args, result):
     print_counts("Reads", result["reads"], READ_ORDER)
     print_counts("Updates", result["updates"], UPDATE_ORDER)
 
-    divergence = result["state_divergence"]
+    for side in ("baseline", "candidate"):
+        limits = result.get(f"{side}_row_limits")
+        if limits:
+            total = sum(limits.values())
+            print(f"\nRow limit: {total} answer{'' if total == 1 else 's'} of the {side} "
+                  f"{'has' if total == 1 else 'have'} as many rows as the row limit the store named, and may be "
+                  f"cut short ("
+                  + ", ".join(f"{count} at a limit of {limit} rows" for limit, count in sorted(limits.items()))
+                  + ").")
+
+    divergence, doubt = result["state_divergence"], result.get("state_doubt")
     different = result["reads"].get(DIFFERENT, 0)
+    if doubt:
+        print(f"\nState: update #{doubt['seq']} ({doubt['_id']}) {doubt['cause']}. "
+              f"From there on the two stores may hold different data;")
+        print(f"  {result['different_after_doubt']} of the {different} differing reads "
+              f"come after it and may be a consequence.")
     if divergence:
         where = " of the candidate file" if divergence.get("file") == "candidate" else ""
         print(f"\nState: update #{divergence['seq']}{where} ({divergence['_id']}) {divergence['cause']}. "
               f"From there on the two stores hold different data;")
         print(f"  {result['different_after_divergence']} of the {different} differing reads "
               f"come after it and may be a consequence.")
+    elif doubt:
+        pass
     elif different and not result.get("files_hold_updates", True):
         print("\nState: neither file contains updates. The differing reads come from the data the stores held "
               "when the runs started, for example after writes made between the two runs.")
@@ -445,8 +535,7 @@ def print_report(args, result):
                 print(f"  #{base.get('seq')} {base.get('_id')}")
                 print(f"    baseline : {describe(base)}")
                 print(f"    candidate: {describe(cand)}"
-                      + ("  (same count, other values)"
-                         if name == DIFFERENT and describe(base) == describe(cand) else ""))
+                      + ("  (same count, other values)" if name == DIFFERENT and same_counts(base, cand) else ""))
                 if args.preview:
                     print(f"    query    : {' '.join(str(base.get('sparql', '')).split())[:args.preview]}")
                 shown += 1
@@ -456,7 +545,8 @@ def print_report(args, result):
 
 def as_json(result):
     out = dict(result)
-    for key in ("reads", "updates", "baseline_errors", "candidate_errors"):
+    for key in ("reads", "updates", "baseline_errors", "candidate_errors",
+                "baseline_row_limits", "candidate_row_limits"):
         out[key] = dict(result[key])
     out["examples"] = {
         name: [{"seq": base.get("seq"), "_id": base.get("_id"),

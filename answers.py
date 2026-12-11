@@ -387,6 +387,25 @@ _OFFSET_RE = re.compile(r"\boffset\s+(\d+)", re.I)
 _ORDER_RE = re.compile(r"\border\s+by\b", re.I)
 
 
+def _inside_and_outer(sparql):
+    """The text of a query up to its last closing brace, and what follows it:
+    the solution modifiers of the query itself."""
+    text = _NOISE_RE.sub(" ", sparql or "")
+    split = text.rfind("}") + 1
+    return text[:split], text[split:]
+
+
+def own_limit(sparql):
+    """The LIMIT of the query itself, with or without ORDER BY; None without one."""
+    limit = _LIMIT_RE.search(_inside_and_outer(sparql)[1])
+    return int(limit.group(1)) if limit else None
+
+
+def own_order(sparql):
+    """Whether the query itself has an ORDER BY."""
+    return bool(_ORDER_RE.search(_inside_and_outer(sparql)[1]))
+
+
 def result_cut(sparql):
     """How LIMIT/OFFSET without ORDER BY may cut the result of a query, or None.
 
@@ -399,9 +418,7 @@ def result_cut(sparql):
     This is a text heuristic, not a parser: the solution modifiers of the query
     itself are looked for after its last closing brace, everything before that
     counts as inside. Strings, IRIs and comments are ignored."""
-    text = _NOISE_RE.sub(" ", sparql or "")
-    split = text.rfind("}") + 1
-    inside, outer = text[:split], text[split:]
+    inside, outer = _inside_and_outer(sparql)
     limit, offset = _LIMIT_RE.search(outer), _OFFSET_RE.search(outer)
     outer_cut = bool(limit or offset) and not _ORDER_RE.search(outer)
     inner_cut = bool(_LIMIT_RE.search(inside) or _OFFSET_RE.search(inside)) and not _ORDER_RE.search(inside)
@@ -410,6 +427,41 @@ def result_cut(sparql):
     return {"limit": int(limit.group(1)) if limit else None,
             "offset": int(offset.group(1)) if offset else 0,
             "inner": inner_cut}
+
+
+def at_row_limit(record):
+    """The row limit of its store that may have cut the answer in a record
+    short, or None.
+
+    Virtuoso cuts the answer to a SELECT at its row limit (ResultSetMaxRows, or
+    the maxrows parameter of a request) and answers HTTP 200. The replay keeps
+    what the store said about that limit in the record:
+
+      max_rows        the header X-SPARQL-MaxRows. Virtuoso 7.2 sends it with
+                      a SELECT answer that has exactly as many rows as the
+                      limit.
+      max_rows_limit  the header X-SPARQL-MaxRows-Limit, the limit a request ran
+                      with, whatever the answer; then the answer is at the limit
+                      when it has that many rows.
+
+    An answer at the limit may be cut short: the store does not say whether
+    more rows were to come. Not when the query has a LIMIT of its own that is
+    no higher: then the store's limit left nothing out. An ASK or a CONSTRUCT
+    is not cut either; with a row limit of 1 Virtuoso sends the header with
+    those too."""
+    if record.get("answer") in ("boolean", "triples"):
+        return None
+    limit, rows = record.get("max_rows"), record.get("rows")
+    if not isinstance(limit, int):
+        limit = record.get("max_rows_limit")
+        if not isinstance(limit, int) or not isinstance(rows, int) or rows < limit:
+            return None
+    elif isinstance(rows, int) and rows != limit:
+        return None
+    own = own_limit(record.get("sparql"))
+    if own is not None and own <= limit:
+        return None
+    return limit
 
 
 def percentile(ordered, fraction):

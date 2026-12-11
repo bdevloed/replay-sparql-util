@@ -67,9 +67,10 @@ every answer (row count and order-independent hashes, see `answers.py`) in the
 Every read gets one verdict: identical, same values in a different notation
 (stores rewrite literals differently, for example `xsd:int` and `xsd:integer`,
 or `+00:00` and `Z`), same rows with different duplicates, not comparable
-(`LIMIT` without `ORDER BY`), different, or failed on one or both sides. Row
-order is never compared. Timings are reported over the reads with comparable
-answers only. `compare_results.py --help` lists the options.
+(`LIMIT` without `ORDER BY`, or an answer at a store's row limit), different,
+or failed on one or both sides. Row order is never compared. Timings are
+reported over the reads with comparable answers only.
+`compare_results.py --help` lists the options.
 
 ### Freezing the request list
 
@@ -102,6 +103,57 @@ Then, per store:
   results files were not replayed from the same list.
 - Pin the store images to a release tag and pass it with `--label`; a tag such
   as `latest` is a different build a month later.
+
+### Requests that name no graphs, on Oxigraph
+
+A read without `FROM`, and an update whose `WHERE` has no `USING` or `WITH`,
+read all graphs on Virtuoso and on QLever. Oxigraph reads its default graph
+instead, which is empty when everything is kept in named graphs: the read
+returns nothing and the update changes nothing, and neither is an error.
+(On Virtuoso this holds for a request of one operation; see below for
+several.)
+Replay on Oxigraph with
+
+    --union-default-graph
+
+and each of these requests carries the parameter that makes Oxigraph read all
+graphs: `union-default-graph` for a read that has no `FROM` or `FROM NAMED`,
+`using-union-graph` for an update that has a `WHERE` and no `USING` or `WITH`.
+Requests that name their graphs go out as captured. The report says how many
+requests got a parameter, and `compare_results.py` says in its header that
+a replay ran with the option. Virtuoso and QLever ignore both parameters.
+(Tested with Oxigraph 0.5.13, Virtuoso 1.3.1 and QLever 0.7.0.)
+
+- Do not start Oxigraph itself with `--union-default-graph` for this. That
+  applies to every request: Oxigraph then ignores the `FROM` list of every
+  query without saying so, so that a read covers all graphs whatever its
+  scope, and it refuses every update that has a `USING` or `WITH` (HTTP 400).
+  The parameter does the same to a request that names its graphs, which is
+  why the replay decides per request.
+- One request cannot say both. An update of several operations, of which one
+  has a `USING` or `WITH` and another reads without, is sent as captured, and
+  on Oxigraph the operation without reads nothing. The record of such a
+  request has a `union_note` and the report counts them. `compare_results.py`
+  names the first one as the update from which the two stores may hold
+  different data. A text the replay cannot read is treated the same way.
+- No parameter makes the stores agree on such a request. Virtuoso 1.3.1 keeps
+  a `WITH` or `USING` in force for the operations that follow it in the same
+  request: after `WITH <g1> ...`, a later operation without `WITH` reads
+  `<g1>` only, and a `GRAPH <g2>` pattern in it finds nothing. Oxigraph
+  takes each operation on its own, as the SPARQL specification says. So a
+  request of several operations can end differently on the two stores, also
+  when every operation names its graphs, and the comparison shows that only
+  in the reads that follow.
+- The replay decides on the captured text. A read that `--scope-encoding`
+  rewrites had a `FROM` list, and goes out without the parameter.
+- An update that names no graph to write to (no `WITH`, and a template, an
+  `INSERT DATA`, a `DELETE DATA` or a `DELETE WHERE` outside `GRAPH`) is
+  refused by Virtuoso 1.3.1 with HTTP 400.
+  Oxigraph accepts it and writes to its default graph, or deletes from it.
+  The comparison shows such an update as failed on one side.
+- A read over all graphs also sees the graphs a store keeps for itself.
+  Virtuoso 1.3.1 has six of them, with 5,745 triples, so a count or a list of
+  types over all graphs differs from the other stores for that reason alone.
 
 ### Trying another way to write the graph scope
 
@@ -413,6 +465,30 @@ Things to know:
 - With `LIMIT` or `OFFSET` and no `ORDER BY`, which rows come back is up to the
   store. Such reads are "not comparable" unless the whole result fitted within
   the `LIMIT`. This is decided from the query text, without parsing it.
+- Virtuoso cuts the answer to a `SELECT` at its row limit (`ResultSetMaxRows`
+  in `virtuoso.ini`, or the `maxrows` parameter of a request) and answers
+  HTTP 200. An answer that has exactly as many rows as the limit comes with
+  the header `X-SPARQL-MaxRows`, whether rows were left out or not. The
+  replay keeps that number in the record (`max_rows`) and counts these
+  answers in its report ("at a row limit"); `compare_results.py` counts them
+  per side. Neither counts an answer to a query whose own `LIMIT` is no
+  higher than the store's limit: there the store left nothing out.
+  - When such an answer differs from one with more distinct rows, the
+    verdict is "not comparable (at a store's row limit)". An answer with
+    fewer distinct rows, or with as many that are not the same, is
+    "different": a cut answer only holds rows of the whole one. When a
+    `LIMIT` of the query itself, without `ORDER BY`, may have cut that other
+    answer, it is "not comparable (LIMIT without ORDER BY)".
+  - Two answers that are both at a row limit are "not comparable" as well,
+    with one exception. Virtuoso cuts after it has ordered the rows. So when
+    both stopped at the same limit and the query has an `ORDER BY` of its
+    own, the two are compared like the answers to that query with that
+    `LIMIT`.
+  - `ASK` and `CONSTRUCT` answers are not cut (Virtuoso 1.3.1).
+  - Virtuoso's development branch (develop/7, November 2026; in no release up
+    to 7.2.17) also sends `X-SPARQL-MaxRows-Limit` with an answer it streams,
+    whatever the number of rows. The replay keeps it as `max_rows_limit`, and
+    such an answer counts as at the limit when it has that many rows.
 - When the two answers have the same number of rows but other values, the
   report cannot show which values differ: only signatures are kept.
 - `CONSTRUCT` and `DESCRIBE` are sent with

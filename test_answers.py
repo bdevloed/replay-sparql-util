@@ -2,6 +2,7 @@
 replay_sparql.py. Run with: python3 -m unittest -v"""
 
 import argparse
+import collections
 import contextlib
 import http.client
 import http.server
@@ -630,10 +631,10 @@ class Replay(unittest.TestCase):
 
     def test_incomplete_response_is_a_failed_request(self):
         with mock.patch.object(urllib.request, "urlopen", side_effect=http.client.IncompleteRead(b"partial", 100)):
-            duration, status, error, content_type, body = replay_sparql.replay_query(
+            duration, status, error, content_type, body, limits = replay_sparql.replay_query(
                 "http://store.invalid/sparql", "SELECT * WHERE {}", "select", 5)
         self.assertIsNone(status)
-        self.assertEqual(body, b"")
+        self.assertEqual((body, limits), (b"", {}))
         self.assertEqual(answers.error_class(status, error), "incomplete")
 
     def test_queries_file(self):
@@ -857,7 +858,7 @@ class FrozenWorkload(unittest.TestCase):
 
         def reject_rewritten(target, sparql, *arguments, **options):
             if "?__g" in sparql:
-                return 0.001, 400, "rejected", "text/plain", b""
+                return 0.001, 400, "rejected", "text/plain", b"", {}
             return send(target, sparql, *arguments, **options)
         with mock.patch.object(replay_sparql, "replay_query", side_effect=reject_rewritten):
             output = self.run_tool("--queries-file", self.scoped_list(), "--target", self.url + "/sparql",
@@ -2688,6 +2689,597 @@ class Headers(unittest.TestCase):
             report = self.compare(*files)
             self.assertNotIn("sent different headers", report)
             self.assertNotIn("replay sent headers", report)
+
+
+class LimitStore(http.server.BaseHTTPRequestHandler):
+    """A SPARQL endpoint that keeps connections open and notes the form fields
+    of every request. Words in the text of a request decide its answer:
+    rowsN (N rows instead of one), maxrowsN (the header X-SPARQL-MaxRows: N),
+    streamN (the header X-SPARQL-MaxRows-Limit: N), badlimit (X-SPARQL-MaxRows
+    with a value that is no number), refuse500 (HTTP 500)."""
+    protocol_version = "HTTP/1.1"
+    log = []  # (text, {every other form field: its value})
+    lock = threading.Lock()
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        fields = urllib.parse.parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode(),
+                                       keep_blank_values=True)
+        kind = "query" if "query" in fields else "update"
+        text = fields[kind][0]
+        with self.lock:
+            self.log.append((text, {name: values[0] for name, values in fields.items() if name != kind}))
+        words = dict(re.findall(r"\b(rows|maxrows|stream)(\d+)\b", text))
+        status = 500 if "refuse500" in text else 200
+        body = b"" if kind == "update" else select([{"x": lit(str(number))} for number in range(int(words.get("rows", 1)))])
+        self.send_response(status)
+        self.send_header("Content-Type", JSON)
+        if "maxrows" in words:
+            self.send_header("X-SPARQL-MaxRows", words["maxrows"])
+        if "stream" in words:
+            self.send_header("X-SPARQL-MaxRows-Limit", words["stream"])
+        if "badlimit" in text:
+            self.send_header("X-SPARQL-MaxRows", "many")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class LimitStoreCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.folder.cleanup)
+        server = QuietServer(("127.0.0.1", 0), LimitStore)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        cls.addClassCleanup(server.server_close)
+        cls.addClassCleanup(server.shutdown)
+        cls.target = "http://127.0.0.1:%d/sparql" % server.server_address[1]
+
+    def replay(self, texts, *options, name="run"):
+        """Replays the texts as requests r1, r2, ...; returns (report, the _meta of the results file, its records
+        by id, what the store noted for each text, the path of the results file)."""
+        listing = os.path.join(self.folder.name, "%s.%s.list.jsonl" % (self.id(), name))
+        results = os.path.join(self.folder.name, "%s.%s.results.jsonl" % (self.id(), name))
+        with open(listing, "w", encoding="utf-8") as handle:
+            for number, text in enumerate(texts, 1):
+                handle.write(json.dumps({"_id": "r%d" % number, "sparql": text}) + "\n")
+        LimitStore.log.clear()
+        output = io.StringIO()
+        with mock.patch.object(sys, "argv", ["replay_sparql.py", "--queries-file", listing, "--target", self.target,
+                                             "--results-file", results, *options]), \
+                contextlib.redirect_stdout(output):
+            replay_sparql.main()
+        with open(results, encoding="utf-8") as handle:
+            lines = [json.loads(line) for line in handle]
+        return (output.getvalue(), lines[0]["_meta"], {line["_id"]: line for line in lines[1:]},
+                dict(LimitStore.log), results)
+
+    def compare(self, baseline, candidate, *options):
+        output = io.StringIO()
+        with mock.patch.object(sys, "argv", ["compare_results.py", baseline, candidate, *options]), \
+                contextlib.redirect_stdout(output):
+            compare_results.main()
+        return output.getvalue()
+
+
+MODES = ([], ["--keep-alive"], ["--concurrency", "2"], ["--concurrency", "2", "--keep-alive"])
+
+
+class AllGraphs(LimitStoreCase):
+    """--union-default-graph: Oxigraph's parameter goes with the requests that name no graphs, and with no other."""
+    READ, UPDATE = scope.UNION_READ, scope.UNION_UPDATE
+
+    def test_which_requests_get_the_parameter(self):
+        prologue = "BASE <http://ex/> PREFIX ex: <http://ex/> "
+        for text, update, expected in (
+                ("SELECT ?s WHERE { ?s ?p ?o }", False, (self.READ, None)),
+                (prologue + "ASK { ?s ?p ?o }", False, (self.READ, None)),
+                ("CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }", False, (self.READ, None)),
+                ("DESCRIBE <http://ex/a>", False, (self.READ, None)),
+                ("SELECT ?g WHERE { GRAPH ?g { ?s ?p ?o } }", False, (self.READ, None)),
+                ("SELECT ?s FROM <http://g/1> WHERE { ?s ?p ?o }", False, (None, None)),
+                ("select ?s from <http://g/1> from <http://g/2> where { ?s ?p ?o }", False, (None, None)),
+                ("SELECT ?s FROM NAMED <http://g/1> WHERE { GRAPH ?g { ?s ?p ?o } }", False, (None, None)),
+                (prologue + "ASK FROM ex:g { ?s ?p ?o }", False, (None, None)),
+                ("CONSTRUCT { ?s ?p ?o } FROM <http://g/1> WHERE { ?s ?p ?o }", False, (None, None)),
+                ("DESCRIBE ?s FROM <http://g/1> WHERE { ?s ?p ?o }", False, (None, None)),
+                # an update reads through its WHERE only
+                ("INSERT DATA { GRAPH <http://g/1> { <http://ex/s> <http://ex/p> 1 } }", True, (None, None)),
+                ("DELETE DATA { GRAPH <http://g/1> { <http://ex/s> <http://ex/p> 1 } }", True, (None, None)),
+                ("CLEAR GRAPH <http://g/1>", True, (None, None)),
+                ("COPY <http://g/1> TO <http://g/2>", True, (None, None)),
+                ("INSERT { GRAPH <http://g/2> { ?s ?p ?o } } WHERE { ?s ?p ?o }", True, (self.UPDATE, None)),
+                ("DELETE WHERE { GRAPH <http://g/1> { ?s ?p ?o } }", True, (self.UPDATE, None)),
+                (prologue + "DELETE { GRAPH ?g { ?s ?p ?o } } WHERE { ?s a ex:T . GRAPH ?g { ?s ?p ?o } }", True,
+                 (self.UPDATE, None)),
+                ("WITH <http://g/1> DELETE { ?s ?p ?o } INSERT { ?s ?p 1 } WHERE { ?s ?p ?o }", True, (None, None)),
+                ("DELETE { ?s ?p ?o } USING <http://g/1> WHERE { ?s ?p ?o }", True, (None, None)),
+                ("INSERT { GRAPH <http://g/2> { ?s ?p ?o } } USING NAMED <http://g/1> WHERE { GRAPH ?g { ?s ?p ?o } }", True,
+                 (None, None)),
+                # several operations in one request
+                ("INSERT DATA { GRAPH <http://g/1> { <http://ex/s> <http://ex/p> 1 } } ; "
+                 "INSERT { GRAPH <http://g/2> { ?s ?p ?o } } WHERE { ?s ?p ?o }", True, (self.UPDATE, None)),
+                ("WITH <http://g/1> DELETE { ?s ?p ?o } WHERE { ?s ?p ?o } ; "
+                 "INSERT DATA { GRAPH <http://g/2> { <http://ex/s> <http://ex/p> 1 } }", True, (None, None)),
+                ("WITH <http://g/1> DELETE { ?s ?p ?o } WHERE { ?s ?p ?o } ; "
+                 "DELETE { ?s ?p ?o } USING <http://g/2> WHERE { ?s ?p ?o }", True, (None, None)),
+                ("WITH <http://g/1> DELETE { ?s ?p ?o } WHERE { ?s ?p ?o } ; "
+                 "INSERT { GRAPH <http://g/2> { ?s ?p ?o } } WHERE { ?s ?p ?o }", True, (None, scope.MIXED)),
+                ("INSERT { GRAPH <http://g/2> { ?s ?p ?o } } WHERE { ?s ?p ?o } ;\n"
+                 "PREFIX ex: <http://ex/> DELETE { ?s ?p ?o } USING ex:g WHERE { ?s ?p ?o }", True, (None, scope.MIXED)),
+                # a ; at the end starts no operation
+                ("INSERT { GRAPH <http://g/2> { ?s ?p ?o } } WHERE { ?s ?p ?o } ;", True, (self.UPDATE, None)),
+                ("WITH <http://g/1> DELETE { ?s ?p ?o } WHERE { ?s ?p ?o } ; ", True, (None, None)),
+                ("DELETE WHERE { ?s ?p ?o }", True, (self.UPDATE, None)),
+                # operations that read no pattern
+                ("LOAD <http://ex/file> INTO GRAPH <http://g/1>", True, (None, None)),
+                ("DROP SILENT GRAPH <http://g/1> ; CREATE GRAPH <http://g/2>", True, (None, None)),
+                ("ADD <http://g/1> TO <http://g/2> ; MOVE <http://g/2> TO <http://g/3>", True, (None, None)),
+                ("DROP GRAPH <http://g/1> ; INSERT { GRAPH <http://g/2> { ?s ?p ?o } } WHERE { ?s ?p ?o }", True,
+                 (self.UPDATE, None)),
+                # a name may hold a middle dot
+                (prologue + "SELECT ?o WHERE { ex:a\u00b7b ex:p ?o }", False, (self.READ, None)),
+                (prologue + "SELECT ?o FROM ex:g\u00b7h WHERE { ex:a\u00b7b ex:p ?o }", False, (None, None)),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(scope.union_parameter(text, update=update), expected)
+
+    def test_a_keyword_only_counts_where_a_clause_can_stand(self):
+        for text, update, expected in (
+                # in a comment, a string, an IRI, a variable or a prefixed name: not a clause
+                ("# FROM <http://g/1>\nSELECT ?s WHERE { ?s ?p ?o }", False, self.READ),
+                ("SELECT ?s WHERE { ?s ?p \"FROM <http://g/1>\" }", False, self.READ),
+                ("SELECT ?from WHERE { ?from <http://ex/from> from:from }", False, self.READ),
+                ("SELECT (\"from\" AS ?x) (<http://ex/from> AS ?y) WHERE { ?s ?p ?o }", False, self.READ),
+                ("PREFIX from: <http://ex/> SELECT (from:f(?s) AS ?x) WHERE { ?s ?p ?o }", False, self.READ),
+                ("PREFIX with: <http://ex/> PREFIX using: <http://ex/> "
+                 "INSERT { GRAPH <http://g/2> { ?s ?p ?o } } WHERE { ?s ?p ?o }", True, self.UPDATE),
+                ("PREFIX where: <http://ex/> INSERT DATA { GRAPH <http://g/2> { where:s where:p 1 } }", True, None),
+                # inside braces nothing counts: these two are no valid SPARQL, and name no graphs where they could
+                ("SELECT ?s WHERE { { SELECT ?s FROM <http://g/1> WHERE { ?s ?p ?o } } }", False, self.READ),
+                ("INSERT { GRAPH <http://g/2> { ?s ?p ?o } } WHERE { { SELECT ?s WITH USING WHERE { ?s ?p ?o } } }", True,
+                 self.UPDATE),
+                ("SELECT ?s WHERE { { SELECT ?s WHERE { ?s ?p ?o } } }", False, self.READ),
+                # a ; inside braces ends no operation
+                ("WITH <http://g/1> DELETE { ?s <http://ex/p> ?o ; <http://ex/q> ?r } "
+                 "WHERE { ?s <http://ex/p> ?o ; <http://ex/q> ?r }", True, None),
+                # a query is one operation, whatever stands in it
+                ("SELECT ?s WHERE { ?s ?p ?o } ; SELECT ?t FROM <http://g/1> WHERE { ?t ?p ?o }", False, None),
+                ("SELECT ?s\nFROM<http://g/1>WHERE{?s ?p ?o}", False, None),
+                ("SELECT ?s #c\n FrOm <http://g/1> { ?s ?p ?o }", False, None),
+                ("INSERT DATA { GRAPH <http://g/1> { <http://ex/s> <http://ex/p> 'using with where ; from' } }", True, None),
+                ("INSERT DATA { GRAPH <http://g/1> { <http://ex/with> <http://ex/using> <http://ex/where> ; "
+                 "<http://ex/p> 1 } }", True, None),
+                ("INSERT { GRAPH <http://g/2> { ?s ?p 'WITH <http://g/1>' } } WHERE { ?s ?p ?o }", True, self.UPDATE),
+                ("# WITH <http://g/1>\nINSERT { GRAPH <http://g/2> { ?s ?p ?o } } WHERE { ?s ?p ?o }", True, self.UPDATE),
+                ("with <http://g/1> insert { ?s ?p 1 } where { ?s ?p ?o }", True, None),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(scope.union_parameter(text, update=update), (expected, None))
+
+    def test_a_text_that_cannot_be_read_gets_a_note_and_no_parameter(self):
+        for text, update in (("SELECT ?s WHERE { ?s ?p \"no end }", False),
+                             ("INSERT { GRAPH <http://g/2> { ?s ?p ?o } } WHERE { ?s ?p 'no end }", True)):
+            parameter, note = scope.union_parameter(text, update=update)
+            self.assertIsNone(parameter)
+            self.assertTrue(note.startswith("unsupported: "), note)
+
+    TEXTS = ["SELECT ?s WHERE { ?s ?p 1 }",                                             # r1
+             "SELECT ?s FROM <http://g/1> WHERE { ?s ?p 2 }",                           # r2
+             "ASK { ?s ?p 3 }",                                                         # r3
+             "SELECT ?s FROM NAMED <http://g/1> WHERE { GRAPH ?g { ?s ?p 4 } }",        # r4
+             "INSERT DATA { GRAPH <http://g/1> { <http://ex/s> <http://ex/p> 5 } }",    # r5
+             "INSERT { GRAPH <http://g/2> { ?s ?p 6 } } WHERE { ?s ?p 6 }",             # r6
+             "WITH <http://g/1> DELETE { ?s ?p 7 } WHERE { ?s ?p 7 }",                  # r7
+             "WITH <http://g/1> DELETE { ?s ?p 8 } WHERE { ?s ?p 8 } ; "
+             "INSERT { GRAPH <http://g/2> { ?s ?p 8 } } WHERE { ?s ?p 8 }",             # r8
+             "DEFINE sql:log-enable 3 SELECT ?s WHERE { ?s ?p 9 }",                     # r9, of an unknown kind
+             "SELECT ?s WHERE { ?s ?p \"10, no end }"]                                  # r10
+    CHECK = "SELECT * WHERE {} LIMIT 1"
+
+    def test_the_replay_sends_it_with_the_requests_that_name_no_graphs(self):
+        with_parameter = {"r1": self.READ, "r3": self.READ, "r6": self.UPDATE, "r9": self.READ}
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                report, meta, records, noted, _ = self.replay(self.TEXTS, "--union-default-graph", *mode)
+                self.assertEqual(len(noted), len(self.TEXTS) + 1)  # and the check of the endpoint
+                self.assertEqual(noted[self.CHECK], {})
+                for number, text in enumerate(self.TEXTS, 1):
+                    key = "r%d" % number
+                    expected = {with_parameter[key]: "true"} if key in with_parameter else {}
+                    self.assertEqual(noted[text], expected, key)
+                    self.assertEqual(records[key].get("union"), True if key in with_parameter else None, key)
+                self.assertEqual(records["r8"]["union_note"], scope.MIXED)
+                self.assertTrue(records["r10"]["union_note"].startswith("unsupported: "))
+                self.assertEqual([key for key, record in records.items() if "union_note" in record], ["r8", "r10"])
+                self.assertIs(meta["union_default_graph"], True)
+                self.assertIn("All graphs    : union-default-graph sent with 3 requests that have no FROM, "
+                              "using-union-graph with 1 update that has a WHERE and no USING or WITH", report)
+                self.assertIn("1 request went out without it and may read nothing: " + scope.MIXED, report)
+                self.assertIn("1 request went out without it and may read nothing: unsupported: ", report)
+
+    def test_without_the_option_no_request_carries_it(self):
+        report, meta, records, noted, _ = self.replay(self.TEXTS)
+        self.assertEqual(len(noted), len(self.TEXTS) + 1)
+        self.assertEqual(set(map(json.dumps, noted.values())), {"{}"})
+        self.assertIs(meta["union_default_graph"], False)
+        self.assertFalse(any("union" in record or "union_note" in record for record in records.values()))
+        self.assertNotIn("All graphs", report)
+        self.assertNotIn("Scope rewrite", report)
+        self.assertNotIn("Scope check", report)
+
+    def test_a_read_that_is_rewritten_goes_out_without_it(self):
+        # the captured text has a FROM list; what goes out names a graph for every pattern instead
+        report, _, records, noted, _ = self.replay(self.TEXTS[:2], "--union-default-graph", "--scope-encoding", "filter")
+        self.assertEqual(records["r2"]["scope"], "rewritten")
+        rewritten = [text for text in noted if "?__g" in text]
+        self.assertEqual(len(rewritten), 1)
+        self.assertEqual(noted[rewritten[0]], {})
+        self.assertNotIn("union", records["r2"])
+        self.assertEqual(noted[self.TEXTS[0]], {self.READ: "true"})
+        self.assertIn("Scope rewrite : ", report)
+        self.assertNotIn("Scope check", report)
+
+    def test_a_read_with_a_padded_scope_goes_out_without_it(self):
+        report, _, records, noted, _ = self.replay(self.TEXTS[:2], "--union-default-graph", "--pad-scope", "2")
+        padded = [text for text in noted if text.count("FROM <") == 3]
+        self.assertEqual(len(padded), 1)
+        self.assertEqual(noted[padded[0]], {})
+        self.assertIs(records["r2"]["padded"], True)
+        self.assertNotIn("union", records["r2"])
+        self.assertEqual(noted[self.TEXTS[0]], {self.READ: "true"})  # no FROM list to pad
+        self.assertIn("union-default-graph sent with 1 request that has no FROM, "
+                      "using-union-graph with 0 updates that have a WHERE", report)
+
+    def test_deciding_is_not_in_the_wall_time(self):
+        decide = scope.union_parameter
+
+        def slow(*arguments, **options):
+            time.sleep(0.5)
+            return decide(*arguments, **options)
+        with mock.patch.object(scope, "union_parameter", side_effect=slow):
+            report, _, records, _, _ = self.replay(self.TEXTS[:2], "--union-default-graph")
+        seconds = {name: float(value) for name, value in re.findall(r"(Wall time|Scope check) +: ([\d.]+) s", report)}
+        self.assertGreaterEqual(seconds["Scope check"], 1.0)  # two requests
+        self.assertLess(seconds["Wall time"], 0.9)  # less than the two decisions took
+        self.assertLess(max(record["duration_ms"] for record in records.values()), 450)  # less than one
+        self.assertNotIn("Scope rewrite", report)  # nothing was rewritten
+
+    def test_compare_results_names_the_replay_and_an_update_that_went_without_it(self):
+        plain = self.replay(self.TEXTS[:8], name="plain")[4]
+        union = self.replay(self.TEXTS[:8], "--union-default-graph", name="union")[4]
+        report = self.compare(plain, union)
+        self.assertIn("requests that name no graphs sent with Oxigraph's parameter to read all graphs)", report)
+        self.assertEqual(report.count("Oxigraph's parameter to read all graphs"), 1)  # the candidate only
+        self.assertIn("State: update #8 (r8) went to the candidate store without the parameter that makes Oxigraph "
+                      "read all graphs (%s), so it can have changed something else there than on the other store. "
+                      "From there on the two stores may hold different data;" % scope.MIXED, report)
+        report = self.compare(union, plain)
+        self.assertIn("State: update #8 (r8) went to the baseline store without the parameter", report)
+        self.assertNotIn("State: update", self.compare(plain, plain))
+        # both replays sent it so: no store is singled out
+        report = self.compare(union, union)
+        self.assertIn("State: update #8 (r8) went to both stores without the parameter that makes Oxigraph read all "
+                      "graphs (%s). When only one of the two is an Oxigraph, it can have changed something else "
+                      "there. From there on the two stores may hold different data;" % scope.MIXED, report)
+        self.assertNotIn("the baseline store", report)
+        records, meta = compare_results.load(union)
+        result = compare_results.compare(records, records, meta, meta)
+        self.assertEqual((result["state_doubt"]["seq"], result["state_doubt"]["sides"]), (8, ["baseline", "candidate"]))
+        self.assertIsNone(result["state_divergence"])
+        # the first such update is the one named
+        twice = collections.OrderedDict(records, u9=dict(records["r8"], _id="u9", seq=9))
+        self.assertEqual(compare_results.compare(twice, twice, meta, meta)["state_doubt"]["seq"], 8)
+        plain_records, plain_meta = compare_results.load(plain)
+        result = compare_results.compare(plain_records, records, plain_meta, meta)
+        self.assertEqual(result["state_doubt"]["sides"], ["candidate"])
+
+    def test_an_update_that_failed_on_one_side_is_named_whatever_went_before(self):
+        union = self.replay(self.TEXTS[:8], "--union-default-graph", name="union")[4]
+        records, meta = compare_results.load(union)
+
+        def broken(key):
+            return dict(records, **{key: dict(records[key], status=400, error="refused", error_class="rejected")})
+
+        def different(key):  # a read that differs after it
+            return dict(records[key], kind="select", **signature([{"x": lit("other")}]))
+        # before the update that went without the parameter: the stores differ from there, the doubt adds nothing
+        result = compare_results.compare(records, broken("r6"), meta, meta)
+        self.assertEqual(result["state_divergence"]["seq"], 6)
+        self.assertIsNone(result["state_doubt"])
+        # after it: both are named, and each counts the differing reads that follow it
+        later = collections.OrderedDict(records)
+        later["r9"] = dict(records["r1"], _id="r9", seq=9)       # a read between the two
+        later["u10"] = dict(records["r5"], _id="u10", seq=10)    # an update that fails on one side
+        later["r11"] = dict(records["r1"], _id="r11", seq=11)    # a read after it
+        other = collections.OrderedDict(later, r9=dict(different("r1"), _id="r9", seq=9),
+                                        r11=dict(different("r1"), _id="r11", seq=11))
+        # without a failed update: the doubt alone explains what may be explained
+        result = compare_results.compare(later, other, meta, meta)
+        self.assertEqual((result["state_doubt"]["seq"], result["state_divergence"]), (8, None))
+        self.assertEqual((result["different_after_doubt"], result["different_after_divergence"]), (2, 0))
+        first, second = os.path.join(self.folder.name, "later.jsonl"), os.path.join(self.folder.name, "other.jsonl")
+
+        def report():
+            for path, side in ((first, later), (second, other)):
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write("".join(json.dumps(record) + "\n" for record in side.values()))
+            return self.compare(first, second)
+        text = report()
+        self.assertIn("  2 of the 2 differing reads come after it and may be a consequence.", text)
+        self.assertEqual(text.count("State:"), 1)
+        other["u10"] = dict(later["u10"], status=400, error="refused", error_class="rejected")
+        result = compare_results.compare(later, other, meta, meta)
+        self.assertEqual((result["state_doubt"]["seq"], result["state_divergence"]["seq"]), (8, 10))
+        self.assertEqual(result["state_divergence"]["cause"], compare_results.FAILED_CANDIDATE)
+        self.assertEqual((result["different_after_doubt"], result["different_after_divergence"]), (2, 1))
+        text = report()
+        self.assertIn("State: update #8 (r8) went to both stores without the parameter", text)
+        self.assertIn("  2 of the 2 differing reads come after it and may be a consequence.", text)
+        self.assertIn("State: update #10 (u10) failed on candidate only. From there on the two stores hold different "
+                      "data;\n  1 of the 2 differing reads come after it and may be a consequence.", text)
+        self.assertLess(text.index("State: update #8"), text.index("State: update #10"))
+        self.assertEqual(text.count("State:"), 2)
+
+
+class RowLimits(LimitStoreCase):
+    """The row limit a store names with an answer: kept in the record, and weighed when two answers differ."""
+
+    def test_an_answer_is_at_the_limit_its_store_named(self):
+        for record, expected in (
+                ({"rows": 20, "max_rows": 20}, 20),
+                ({"max_rows": 20}, 20),  # --no-answer-check: the header only comes with that many rows
+                ({"rows": 20, "max_rows_limit": 20}, 20),
+                ({"rows": 5, "max_rows_limit": 20}, None),
+                ({"max_rows_limit": 20}, None),
+                ({"rows": 15, "max_rows": 15, "max_rows_limit": 10000}, 15),
+                ({"rows": 20}, None), ({}, None), ({"rows": 20, "max_rows": None}, None),
+                ({"rows": 20, "max_rows": "20"}, None),
+                # a LIMIT of the query itself that is no higher: the store's limit left nothing out
+                ({"rows": 20, "max_rows": 20, "sparql": "SELECT ?x WHERE { ?s ?p ?x } LIMIT 20"}, None),
+                ({"rows": 20, "max_rows": 20, "sparql": "SELECT ?x WHERE { ?s ?p ?x } ORDER BY ?x LIMIT 20"}, None),
+                ({"max_rows": 20, "sparql": "SELECT ?x WHERE { ?s ?p ?x } ORDER BY ?x LIMIT 20 OFFSET 40"}, None),
+                ({"rows": 20, "max_rows_limit": 20, "sparql": "SELECT ?x WHERE { ?s ?p ?x } LIMIT 10"}, None),
+                ({"rows": 20, "max_rows": 20, "sparql": "SELECT ?x WHERE { ?s ?p ?x } ORDER BY ?x LIMIT 21"}, 20),
+                ({"rows": 20, "max_rows": 20, "sparql": "SELECT ?x WHERE { ?s ?p ?x } ORDER BY ?x OFFSET 5"}, 20),
+                ({"rows": 20, "max_rows": 20, "sparql": "SELECT ?x WHERE { { SELECT ?x WHERE { ?s ?p ?x } LIMIT 5 } }"}, 20),
+                ({"rows": 20, "max_rows": 20, "sparql": "SELECT ?x WHERE { ?s ?p 'LIMIT 20' } # LIMIT 20"}, 20),
+                # with a row limit of 1 the header also comes with answers that are not cut
+                ({"answer": "boolean", "boolean": True, "max_rows": 1}, None),
+                ({"answer": "triples", "rows": 50, "max_rows": 1}, None),
+                ({"answer": "triples", "rows": 1, "max_rows": 1}, None),
+                ({"answer": "rows", "rows": 1, "max_rows": 1}, 1),
+                ({"answer": "rows", "rows": 50, "max_rows": 1}, None)):  # the header is not about these rows
+            self.assertEqual(answers.at_row_limit(record), expected, record)
+
+    def test_headers_that_name_a_row_limit(self):
+        def limits(*pairs):
+            message = http.client.HTTPMessage()
+            for name, value in pairs:
+                message[name] = value
+            return replay_sparql.row_limits(message)
+        self.assertEqual(limits(("Content-Type", JSON)), {})
+        self.assertEqual(limits(("X-SPARQL-MaxRows", "20")), {"max_rows": 20})
+        self.assertEqual(limits(("x-sparql-maxrows", " 1000000 ")), {"max_rows": 1000000})
+        self.assertEqual(limits(("X-SPARQL-MaxRows-Limit", "10000")), {"max_rows_limit": 10000})
+        self.assertEqual(limits(("X-SPARQL-MaxRows", "15"), ("X-SPARQL-MaxRows-Limit", "10000")),
+                         {"max_rows": 15, "max_rows_limit": 10000})
+        for value in ("", "many", "-1", "1.5", "²", "0", "000", "9" * 19, "9" * 5000):
+            self.assertEqual(limits(("X-SPARQL-MaxRows", value)), {}, value[:20])
+        self.assertEqual(limits(("X-SPARQL-MaxRows", "9" * 18)), {"max_rows": 10 ** 18 - 1})
+
+    TEXTS = ["SELECT ?x WHERE { ?x <http://ex/rows20> <http://ex/maxrows20> }",   # r1: at the limit
+             "SELECT ?x WHERE { ?x <http://ex/rows5> 2 }",                        # r2: says nothing
+             "SELECT ?x WHERE { ?x <http://ex/rows20> <http://ex/stream20> }",    # r3: at the limit of a stream
+             "SELECT ?x WHERE { ?x <http://ex/rows5> <http://ex/stream20> }",     # r4: a stream below its limit
+             "SELECT ?x WHERE { ?x <http://ex/rows3> <http://ex/badlimit> }",     # r5
+             "SELECT ?x WHERE { ?x <http://ex/refuse500> <http://ex/maxrows20> }",  # r6: an error with the header
+             "SELECT ?x WHERE { ?x <http://ex/rows15> <http://ex/maxrows15> }",   # r7: at another limit
+             "INSERT DATA { <http://ex/s> <http://ex/p> 8 }"]                     # r8
+
+    def test_the_record_keeps_the_row_limit_the_store_named(self):
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                report, _, records, _, _ = self.replay(self.TEXTS, *mode)
+                kept = {key: {name: record[name] for name in ("max_rows", "max_rows_limit") if name in record}
+                        for key, record in records.items()}
+                self.assertEqual(kept, {"r1": {"max_rows": 20}, "r2": {}, "r3": {"max_rows_limit": 20},
+                                        "r4": {"max_rows_limit": 20}, "r5": {}, "r6": {}, "r7": {"max_rows": 15},
+                                        "r8": {}})
+                self.assertEqual((records["r6"]["status"], records["r6"]["error_class"]), (500, "server-error"))
+                self.assertIn("  at a row limit : 3 may be cut short (1 at the store's limit of 15 rows, "
+                              "2 at the store's limit of 20 rows)", report)
+                self.assertEqual(report.count("at a row limit"), 1)  # not under UPDATE
+
+    def test_without_the_answer_check_the_header_alone_tells(self):
+        report, _, records, _, _ = self.replay(self.TEXTS, "--no-answer-check")
+        self.assertNotIn("rows", records["r1"])
+        self.assertEqual((records["r1"]["max_rows"], records["r3"]["max_rows_limit"]), (20, 20))
+        # of a stream only the limit is known, not whether the answer reached it
+        self.assertIn("  at a row limit : 2 may be cut short (1 at the store's limit of 15 rows, "
+                      "1 at the store's limit of 20 rows)", report)
+
+    def test_no_line_when_no_answer_is_at_a_limit(self):
+        report, _, _, _, _ = self.replay(self.TEXTS[1:2] + self.TEXTS[3:6])
+        self.assertNotIn("at a row limit", report)
+
+    def test_a_query_with_a_limit_that_is_no_higher_is_not_counted(self):
+        texts = [self.TEXTS[0] + " ORDER BY ?x LIMIT 20",   # r1: the header comes, and nothing was left out
+                 self.TEXTS[0] + " LIMIT 20",                # r2
+                 self.TEXTS[0] + " ORDER BY ?x LIMIT 30",    # r3: cut by the store
+                 self.TEXTS[0] + " ORDER BY ?x"]             # r4
+        report, _, records, _, results = self.replay(texts)
+        self.assertEqual([record.get("max_rows") for record in records.values()], [20] * 4)
+        self.assertIn("  at a row limit : 2 may be cut short (2 at the store's limit of 20 rows)", report)
+        compared = self.compare(results, results, "--json", os.path.join(self.folder.name, "limit.json"))
+        self.assertIn("Row limit: 2 answers of the baseline have as many rows", compared)
+        with open(os.path.join(self.folder.name, "limit.json"), encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["candidate_row_limits"], {"20": 2})
+
+    def record(self, values, _id="a", **extra):
+        record = {"seq": 1, "_id": _id, "kind": "select", "status": 200, "error": None, "error_class": None,
+                  "sparql": "SELECT ?x WHERE { ?s ?p ?x }", "duration_ms": 1.0}
+        record.update(signature([{"x": lit(str(value))} for value in values]))
+        record.update(extra)
+        return record
+
+    def test_a_difference_at_a_row_limit_is_not_comparable(self):
+        verdict = compare_results.verdict
+        cut = self.record(range(20), max_rows=20)
+        whole = self.record(range(50))
+        self.assertEqual(verdict(cut, whole), compare_results.ROW_LIMIT)
+        self.assertEqual(verdict(whole, cut), compare_results.ROW_LIMIT)
+        self.assertEqual(verdict(self.record(range(20), max_rows_limit=20), whole), compare_results.ROW_LIMIT)
+        # a longer answer cannot be checked against the cut one: with other rows the verdict is the same
+        self.assertEqual(verdict(cut, self.record(range(100, 150))), compare_results.ROW_LIMIT)
+        self.assertEqual(verdict(cut, self.record(range(100, 121))), compare_results.ROW_LIMIT)
+        # both cut, at the same limit or at another: which rows a store keeps is up to the store
+        self.assertEqual(verdict(cut, self.record(range(30, 50), max_rows=20)), compare_results.ROW_LIMIT)
+        self.assertEqual(verdict(cut, self.record(range(30, 50), max_rows_limit=20)), compare_results.ROW_LIMIT)
+        self.assertEqual(verdict(cut, self.record(range(15), max_rows=15)), compare_results.ROW_LIMIT)
+        self.assertEqual(verdict(self.record(range(15), max_rows=15), cut), compare_results.ROW_LIMIT)
+        # the same answer is the same answer, limit or not
+        self.assertEqual(verdict(cut, self.record(range(20))), compare_results.IDENTICAL)
+        self.assertEqual(verdict(cut, dict(cut)), compare_results.IDENTICAL)
+
+    def test_an_answer_that_is_not_longer_than_the_cut_one_is_a_difference(self):
+        # a cut answer holds rows of the whole one: the whole one has more distinct rows, or the same ones
+        verdict = compare_results.verdict
+        cut = self.record(range(20), max_rows=20)
+        self.assertEqual(verdict(cut, self.record(range(17))), compare_results.DIFFERENT)
+        self.assertEqual(verdict(self.record(range(17)), cut), compare_results.DIFFERENT)
+        self.assertEqual(verdict(cut, self.record([])), compare_results.DIFFERENT)
+        self.assertEqual(verdict(cut, self.record(range(100, 120))), compare_results.DIFFERENT)
+        self.assertEqual(verdict(self.record(range(100, 120)), cut), compare_results.DIFFERENT)
+        # counted in distinct rows: the other store may return a row once where this one repeats it
+        repeated = self.record(list(range(10)) * 2, max_rows=20)
+        self.assertEqual(verdict(repeated, self.record(range(12))), compare_results.ROW_LIMIT)
+        self.assertEqual(verdict(repeated, self.record(range(10))), compare_results.DUPLICATES)
+        self.assertEqual(verdict(repeated, self.record(range(100, 110))), compare_results.DIFFERENT)
+        self.assertEqual(verdict(repeated, self.record(range(9))), compare_results.DIFFERENT)
+        # a stream that stayed below its limit was not cut
+        self.assertEqual(verdict(self.record(range(5), max_rows_limit=20), self.record(range(7))),
+                         compare_results.DIFFERENT)
+
+    def test_at_a_row_limit_and_the_query_has_a_limit_of_its_own(self):
+        verdict = compare_results.verdict
+
+        def pair(text, other, **limit):
+            """The verdict on an answer of 20 rows at the store's limit of 20 and another answer, both ways."""
+            cut = self.record(range(20), sparql=text, **(limit or {"max_rows": 20}))
+            there = verdict(cut, self.record(other, sparql=text))
+            self.assertEqual(verdict(self.record(other, sparql=text), cut), there)
+            return there
+        thirty = "SELECT ?x WHERE { ?s ?p ?x } LIMIT 30"
+        # the other store returned its 30: any 30 of what it has, so fewer distinct rows prove nothing
+        self.assertEqual(pair(thirty, list(range(100, 115)) * 2), compare_results.UNORDERED)
+        self.assertEqual(pair(thirty, range(100, 130)), compare_results.ROW_LIMIT)
+        # it returned fewer than the LIMIT asks for: that is all it has
+        self.assertEqual(pair(thirty, list(range(9)) * 2 + list(range(100, 107))), compare_results.DIFFERENT)
+        self.assertEqual(pair(thirty, range(25)), compare_results.ROW_LIMIT)
+        # a LIMIT as high as the store's limit: nothing new
+        twenty = "SELECT ?x WHERE { ?s ?p ?x } LIMIT 20"
+        self.assertEqual(pair(twenty, range(100, 120)), compare_results.UNORDERED)
+        self.assertEqual(pair(twenty, range(17)), compare_results.DIFFERENT)
+        self.assertEqual(pair(twenty, range(100, 120), max_rows_limit=20), compare_results.UNORDERED)
+        # with ORDER BY the query cuts nothing at will
+        ordered = "SELECT ?x WHERE { ?s ?p ?x } ORDER BY ?x LIMIT 30"
+        self.assertEqual(pair(ordered, list(range(100, 115)) * 2), compare_results.DIFFERENT)
+        self.assertEqual(pair(ordered, range(100, 130)), compare_results.ROW_LIMIT)
+        # a cut inside a subquery, or an OFFSET: the number of rows says nothing
+        inner = "SELECT ?x WHERE { { SELECT ?x WHERE { ?s ?p ?x } LIMIT 30 } }"
+        self.assertEqual(pair(inner, range(100, 117)), compare_results.UNORDERED)
+        self.assertEqual(pair(inner + " LIMIT 30", range(100, 117)), compare_results.UNORDERED)
+        self.assertEqual(pair("SELECT ?x WHERE { ?s ?p ?x } OFFSET 5", range(100, 117)), compare_results.UNORDERED)
+        self.assertEqual(pair("SELECT ?x WHERE { ?s ?p ?x } LIMIT 30 OFFSET 5", range(100, 117)),
+                         compare_results.UNORDERED)
+
+    def test_both_at_the_same_row_limit_and_the_query_orders_its_rows(self):
+        verdict = compare_results.verdict
+
+        def pair(text, other, limit=20, **base):
+            """The verdict on two answers of 20 rows that are both at their store's limit, both ways."""
+            one = self.record(range(20), sparql=text, **(base or {"max_rows": 20}))
+            two = self.record(other, sparql=text, max_rows=limit)
+            self.assertEqual(verdict(two, one), verdict(one, two))
+            return verdict(one, two)
+        ordered = "SELECT ?x WHERE { ?s ?p ?x } ORDER BY ?x"
+        # the cut comes after the ordering: both hold the first 20 rows, so other rows are a difference
+        self.assertEqual(pair(ordered, range(1, 21)), compare_results.DIFFERENT)
+        self.assertEqual(pair(ordered, range(100, 120)), compare_results.DIFFERENT)
+        self.assertEqual(pair(ordered, range(20)), compare_results.IDENTICAL)
+        self.assertEqual(pair(ordered, range(1, 21), max_rows_limit=20), compare_results.DIFFERENT)
+        self.assertEqual(pair(ordered + " LIMIT 30", range(1, 21)), compare_results.DIFFERENT)
+        self.assertEqual(pair("SELECT ?x WHERE { ?s ?p ?x } ORDER BY DESC(?x) OFFSET 5", range(1, 21)),
+                         compare_results.DIFFERENT)
+        # without an ORDER BY of the query itself, or at another limit, the stores kept what they chose
+        self.assertEqual(pair("SELECT ?x WHERE { ?s ?p ?x }", range(1, 21)), compare_results.ROW_LIMIT)
+        self.assertEqual(pair("SELECT ?x WHERE { { SELECT ?x WHERE { ?s ?p ?x } ORDER BY ?x } }", range(1, 21)),
+                         compare_results.ROW_LIMIT)
+        self.assertEqual(pair(ordered, range(1, 16), limit=15), compare_results.ROW_LIMIT)
+        # ordered, with an unordered cut inside: the rows that were ordered are up to the store
+        inner = "SELECT ?x WHERE { { SELECT ?x WHERE { ?s ?p ?x } LIMIT 40 } } ORDER BY ?x"
+        self.assertEqual(pair(inner, range(1, 21)), compare_results.UNORDERED)
+
+    def test_a_limit_of_the_query_that_is_no_higher_leaves_the_usual_verdicts(self):
+        verdict = compare_results.verdict
+        ordered = "SELECT ?x WHERE { ?s ?p ?x } ORDER BY ?x LIMIT 20"
+        page = self.record(list(range(10)) * 2, sparql=ordered, max_rows=20)  # 20 rows, the header, nothing cut
+        other = self.record(range(100, 120), sparql=ordered)
+        self.assertEqual(verdict(page, other), compare_results.DIFFERENT)  # more distinct rows prove nothing here
+        self.assertEqual(verdict(other, page), compare_results.DIFFERENT)
+        self.assertEqual(verdict(page, self.record(range(100, 120), sparql=ordered, max_rows=20)),
+                         compare_results.DIFFERENT)
+        self.assertEqual(verdict(page, self.record(range(10), sparql=ordered)), compare_results.DUPLICATES)
+
+    def test_the_hint_for_other_values_does_not_depend_on_the_row_limit(self):
+        self.assertTrue(compare_results.same_counts(self.record(range(20), max_rows=20), self.record(range(30, 50))))
+        self.assertFalse(compare_results.same_counts(self.record(range(20)), self.record(range(21))))
+        self.assertFalse(compare_results.same_counts(self.record(range(20)), self.record(list(range(10)) * 2)))
+        self.assertFalse(compare_results.same_counts({"answer": "boolean", "boolean": True},
+                                                     {"answer": "boolean", "boolean": False}))
+        first, second = (os.path.join(self.folder.name, "hint.%d.jsonl" % number) for number in (1, 2))
+        for path, record in ((first, self.record(range(20), max_rows=20)), (second, self.record(range(30, 50)))):
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(record) + "\n")
+        report = self.compare(first, second)
+        self.assertIn("baseline : 20 rows (20 distinct), at the store's row limit of 20\n", report)
+        self.assertIn("candidate: 20 rows (20 distinct)  (same count, other values)", report)
+
+    def test_the_comparison_counts_the_answers_at_a_row_limit(self):
+        baseline = self.replay(self.TEXTS, name="baseline")[4]
+        # the other store has no row limit: more rows where the first was cut
+        longer = [text.replace("maxrows20", "x").replace("stream20", "y").replace("maxrows15", "z")
+                  .replace("rows20", "rows50").replace("rows15", "rows10") for text in self.TEXTS]
+        candidate = os.path.join(self.folder.name, "%s.candidate.jsonl" % self.id())
+        other = self.replay(longer, name="other")[4]
+        with open(other, encoding="utf-8") as handle, open(candidate, "w", encoding="utf-8") as out:
+            for number, line in enumerate(handle):
+                item = json.loads(line)
+                if number:
+                    item["sparql"] = self.TEXTS[number - 1]  # the same list, as two stores would get it
+                out.write(json.dumps(item) + "\n")
+        details = os.path.join(self.folder.name, "%s.json" % self.id())
+        report = self.compare(baseline, candidate, "--json", details)
+        for name, count in ((compare_results.ROW_LIMIT, 2),    # r1 and r3
+                            (compare_results.DIFFERENT, 1)):   # r7: 15 rows cut, 10 on the other
+            self.assertIn("  %-40s %8d  " % (name, count), report)  # the columns line up
+            self.assertLessEqual(len(name), 40)
+        self.assertIn("Row limit: 3 answers of the baseline have as many rows as the row limit the store named, and "
+                      "may be cut short (1 at a limit of 15 rows, 2 at a limit of 20 rows).", report)
+        self.assertNotIn("of the candidate", report)
+        self.assertIn("baseline : 20 rows (20 distinct), at the store's row limit of 20", report)
+        self.assertIn("candidate: 50 rows (50 distinct)\n", report)
+        with open(details, encoding="utf-8") as handle:
+            written = json.load(handle)
+        self.assertEqual(written["baseline_row_limits"], {"15": 1, "20": 2})
+        self.assertEqual(written["candidate_row_limits"], {})
+        one = self.compare(candidate, self.replay(self.TEXTS[:1], name="one")[4])
+        self.assertIn("Row limit: 1 answer of the candidate has as many rows as the row limit the store named, and "
+                      "may be cut short (1 at a limit of 20 rows).", one)
 
 
 if __name__ == "__main__":
